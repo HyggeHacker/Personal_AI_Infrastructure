@@ -1,18 +1,16 @@
 ---
-description: Show and toggle which rows the LifeOS statusline renders
-argument-hint: "[<row> | off <row> | on <row> | reset | all-on | all-off]"
+name: statusline
+description: Switch the statusline on or off. It is the one always-visible status display. Bare "statusline" reports which is on.
+argument-hint: [on | off | status]
+version: 1.0.1
 ---
 
-Control which rows the LifeOS statusline shows. Each row is independently toggleable; the statusline reflects changes on its next tick (~1s).
+# statusline — the always-visible status display, on or off
 
-Run exactly this and show me its output verbatim (it's a rendered control panel), nothing else:
+The principal typing `/statusline on` means: bring the statusline back. `/statusline off` means: take it away for now; nothing else replaces it, because the statusline is the one status display. Bare `/statusline` asks which is on. The tool is `LIFEOS/TOOLS/StatusLine.ts`.
 
-```bash
-bun "$HOME/.claude/LIFEOS/TOOLS/StatuslineRows.ts" $ARGUMENTS
-```
+- `/statusline on` → `bun LIFEOS/TOOLS/StatusLine.ts on`. Puts the overlay's kept block back (or the stock one) and regenerates `settings.json`.
+- `/statusline off` → `bun LIFEOS/TOOLS/StatusLine.ts off`. Sets `statusLine: { "__merge": "remove" }` in `USER/CONFIG/settings.user.json`, keeps the old block in `MEMORY/STATE/statusline-kept.json`, regenerates `settings.json`.
+- `/statusline` or `/statusline status` → `bun LIFEOS/TOOLS/StatusLine.ts status`.
 
-Notes:
-- No argument → lists every row with its ON/OFF state.
-- `/statusline quote` toggles that row; `/statusline off files` / `/statusline on state` force a state.
-- `/statusline reset` restores the default (D) layout; `/statusline all-on` / `all-off` flip everything.
-- Rows: header, state, effort, memory_health, env, agents, context, files, use, quote.
+`settings.json` is generated at every SessionStart (settings.system.json ⊕ the overlay), so the switch lives in the overlay; editing `settings.json` by hand is undone by the next merge. Run it, commit the overlay line and `settings.json`, and say the change shows in new sessions; a running session keeps what it started with.

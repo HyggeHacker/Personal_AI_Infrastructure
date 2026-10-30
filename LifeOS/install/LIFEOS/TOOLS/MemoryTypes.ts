@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /**
+ * @version 1.3.22
  * MemoryTypes — frozen type registry for LifeOS's unified memory subsystem.
  *
  * LifeOS autonomic memory subsystem, F12.
@@ -13,11 +14,10 @@
  * Four initial types. Extensible by adding a registry entry — no other code
  * changes required.
  *
- *   memory       — durable fact about {{PRINCIPAL_NAME}} or {{DA_NAME}} (hot-layer, always loaded)
- *   idea         — captured thought / insight (loads on relevance)
- *   knowledge    — entity note: person / company / research (loads on relevance)
- *   proposal     — low-confidence identity edit awaiting principal approval
- *   skill-lesson — a lesson a skill learned about itself, propose-only into its own Gotchas
+ *   memory     — durable fact about the principal or the assistant (hot-layer, always loaded)
+ *   idea       — captured thought / insight (loads on relevance)
+ *   knowledge  — entity note: person / company / research (loads on relevance)
+ *   proposal   — low-confidence identity edit awaiting principal approval
  *
  * The registry is `Object.freeze`d at module load (ISC-160). A new type means
  * appending a registry entry, reviewing the change, committing — never a
@@ -36,28 +36,20 @@
  *   bun MemoryTypes.ts test                # smoke test
  */
 
-import { resolve as pathResolve, join as pathJoin } from "node:path";
+import { resolve as pathResolve, join as pathJoin, dirname as pathDirname, basename as pathBasename } from "node:path";
 import { homedir } from "node:os";
+import { existsSync, realpathSync } from "node:fs";
+import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
 
 // ── Paths ──
 
-const CLAUDE_ROOT = pathResolve(homedir(), ".claude");
+const CLAUDE_ROOT = getClaudeDir();
 const LIFEOS_DIR = pathJoin(CLAUDE_ROOT, "LIFEOS");
 const KNOWLEDGE_DIR = pathJoin(LIFEOS_DIR, "MEMORY", "KNOWLEDGE");
 
 export const PRINCIPAL_MEMORY_PATH = pathJoin(LIFEOS_DIR, "USER", "PRINCIPAL", "PRINCIPAL_MEMORY.md");
 export const DA_MEMORY_PATH = pathJoin(LIFEOS_DIR, "USER", "DIGITAL_ASSISTANT", "DA_MEMORY.md");
 export const PENDING_PROPOSALS_PATH = pathJoin(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "pending-proposals.jsonl");
-// ── LIFEOS-PRIVATE (skill-lesson) ── (fenced for trivial upstream rebase; see issue danielmiessler/LifeOS#1450)
-// Skill-lessons get their OWN queue file, not the identity-proposal queue. The
-// identity consumers (telegram-proposals.ts loadProposalQueue → writeProposalQueue)
-// filter to rows carrying target_file+edit and rewrite the file from that filtered
-// set, so a foreign row sharing pending-proposals.jsonl would be silently dropped
-// on the next approve/reject. A dedicated file keeps skill-lessons durable and
-// isolates them from the identity-proposal apply path until a skill-lesson-aware
-// surfacer is built.
-export const PENDING_SKILL_LESSONS_PATH = pathJoin(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "pending-skill-lessons.jsonl");
-// ── END LIFEOS-PRIVATE ──
 export const TIER_B_AUDIT_PATH = pathJoin(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "tier-b-writes.jsonl");
 
 // ── Proposal target paths (Tier C identity-doctrine + Tier B propose-first files) ──
@@ -74,13 +66,13 @@ export const WRITINGSTYLE_PATH = pathJoin(LIFEOS_DIR, "USER", "PRINCIPAL", "WRIT
 export const RESUME_PATH = pathJoin(LIFEOS_DIR, "USER", "PRINCIPAL", "RESUME.md");
 export const DEFINITIONS_PATH = pathJoin(LIFEOS_DIR, "USER", "DEFINITIONS.md");
 export const CANONICAL_CONTENT_PATH = pathJoin(LIFEOS_DIR, "USER", "CANONICAL_CONTENT.md");
-export const OPERATIONAL_RULES_PATH = pathJoin(LIFEOS_DIR, "USER", "CONFIG", "OPERATIONAL_RULES.md");
+export const OPERATIONAL_PREFERENCES_PATH = pathJoin(LIFEOS_DIR, "USER", "CONFIG", "OPERATIONAL_PREFERENCES.md");
 export const PROJECTS_PATH = pathJoin(LIFEOS_DIR, "USER", "PROJECTS.md");
 export const CONTACTS_PATH = pathJoin(LIFEOS_DIR, "USER", "CONTACTS.md");
 
 // ── Types ──
 
-export type MemoryTypeName = "memory" | "idea" | "knowledge" | "proposal" | "skill-lesson"; // LIFEOS-PRIVATE: "skill-lesson" (see #1450)
+export type MemoryTypeName = "memory" | "idea" | "knowledge" | "proposal";
 export type Tier = "A" | "B" | "C";
 export type LoadTiming = "always" | "on-relevance" | "surface-only";
 export type WriteMode = "set-overwrite" | "append" | "queue";
@@ -113,9 +105,19 @@ export interface MemoryItem {
   content?: string;
   /** Full desired entry list — used by op:"set" (REPLACES the file). */
   entries?: string[];
+  /**
+   * Declares this op:"set" a DELIBERATE consolidation (merge related entries,
+   * drop the stalest), which is the one case allowed to net-drop entries past
+   * MemoryWriter's erosion guard. Honored only at/above CONSOLIDATE_THRESHOLD
+   * occupancy — below that it is ignored, so it can never become a general
+   * erosion bypass (public issue #1905, @ksjayeshks).
+   */
+  consolidate?: boolean;
   /** How this fact is known. Defaults to "explicit" when absent. */
   provenance?: Provenance;
   confidence?: number;
+  /** Harness session that produced this item — threads to the ledger row for provenance. */
+  source_session?: string;
 }
 
 export interface IdeaItem {
@@ -188,7 +190,7 @@ export type ProposalTargetKind =
   | "definition"          // DEFINITIONS.md
   | "canonical-content"   // CANONICAL_CONTENT.md
   | "resume"              // RESUME.md
-  | "operational-rule"    // CONFIG/OPERATIONAL_RULES.md
+  | "operational-rule"    // CONFIG/OPERATIONAL_PREFERENCES.md
   | "projects"            // PROJECTS.md (Tier B; propose first-time additions)
   | "contacts";           // CONTACTS.md (Tier B; propose first-time additions)
 
@@ -208,7 +210,7 @@ export const PROPOSAL_KIND_TO_FILES: Readonly<Record<ProposalTargetKind, readonl
   definition:           Object.freeze([DEFINITIONS_PATH]),
   "canonical-content":  Object.freeze([CANONICAL_CONTENT_PATH]),
   resume:               Object.freeze([RESUME_PATH]),
-  "operational-rule":   Object.freeze([OPERATIONAL_RULES_PATH]),
+  "operational-rule":   Object.freeze([OPERATIONAL_PREFERENCES_PATH]),
   projects:             Object.freeze([PROJECTS_PATH]),
   contacts:             Object.freeze([CONTACTS_PATH]),
 });
@@ -233,11 +235,51 @@ export const ALWAYS_LOADED_KINDS: ReadonlySet<ProposalTargetKind> = Object.freez
  * proposal was rejected for the tilde alone). Expand it before any allowlist
  * comparison; the allowlist itself stays absolute.
  */
+/** Every allowlisted target across every kind — the gate's whole vocabulary. */
+const ALL_ALLOWED_TARGETS: readonly string[] = Object.freeze(Object.values(PROPOSAL_KIND_TO_FILES).flat());
+
 export function normalizeProposalTargetFile(targetFile: string): string {
-  if (targetFile === "~" || targetFile.startsWith("~/")) {
-    return pathJoin(homedir(), targetFile.slice(1));
+  // The reviewer also pads target_file with whitespace (public issue #2047, @aveneri).
+  const t = targetFile.trim();
+  if (t === "~" || t.startsWith("~/")) {
+    return pathJoin(homedir(), t.slice(1));
   }
-  return targetFile;
+  // A repo-relative path ("LIFEOS/USER/.../DA_IDENTITY.md") names a real
+  // allowlisted file but never matched the absolute allowlist, so the reviewer's
+  // proposal was rejected as "not an allowed target" (2026-08-19: a DA_IDENTITY
+  // proposal died this way while the self-test passed, because the test only
+  // ever supplied the ~-prefixed form). Resolve it against the repo root so both
+  // spellings compare equal. LEXICAL here: the allowlist stores the
+  // ~/.claude/LIFEOS/USER/... spelling, and USER is a symlink, so dereferencing
+  // would rewrite the path out of the allowlist (pinProposalTargetFile does the
+  // realpath comparison, and returns the allowlist spelling). This widens the
+  // accepted SPELLINGS, never the allowed FILES — the exact-match check below is
+  // still the gate, and a traversal resolves to something not on the list.
+  // The reviewer also emits the LIFEOS-relative form ("USER/.../DA_IDENTITY.md",
+  // public issue #2047, @aveneri): try both roots, take the first that lands on
+  // the allowlist, else keep the repo-root resolution so the gate rejects it.
+  if (!t.startsWith("/")) {
+    const candidates = [pathResolve(CLAUDE_ROOT, t), pathResolve(LIFEOS_DIR, t)];
+    return candidates.find((c) => ALL_ALLOWED_TARGETS.includes(c)) ?? candidates[0];
+  }
+  return t;
+}
+
+/**
+ * realpath of the closest existing ancestor plus the remaining segments, so a
+ * path whose file does not exist yet still canonicalizes its directory. Falls
+ * back to the input when nothing on the path exists or realpath fails.
+ */
+function realpathLenient(p: string): string {
+  let dir = p;
+  const rest: string[] = [];
+  while (!existsSync(dir)) {
+    const parent = pathDirname(dir);
+    if (parent === dir) return p;
+    rest.unshift(pathBasename(dir));
+    dir = parent;
+  }
+  try { return pathJoin(realpathSync(dir), ...rest); } catch { return p; }
 }
 
 /**
@@ -269,7 +311,7 @@ export function inferProposalKind(targetFile: string): ProposalTargetKind {
  */
 export function pinProposalTargetFile(kind: ProposalTargetKind, suppliedTargetFile: string): string | null {
   const allowed = PROPOSAL_KIND_TO_FILES[kind];
-  // Default-deny for an unknown/unmapped kind (Max review 2026-08-10, INFO #1):
+  // Default-deny for an unknown/unmapped kind (Astra review 2026-08-10, INFO #1):
   // PROPOSAL_KIND_TO_FILES is exhaustive over ProposalTargetKind and every entry
   // is non-empty, so this branch is only reachable via a runtime string that
   // isn't a real kind (e.g. a hand-written queue row). Passing its supplied path
@@ -278,7 +320,15 @@ export function pinProposalTargetFile(kind: ProposalTargetKind, suppliedTargetFi
   if (!allowed || allowed.length === 0) return null;
   if (allowed.length === 1) return allowed[0];
   const normalized = normalizeProposalTargetFile(suppliedTargetFile);
-  return allowed.includes(normalized) ? normalized : null;
+  if (allowed.includes(normalized)) return normalized;
+  // The symlink-target spelling (~/.config/LIFEOS/USER/... when LIFEOS/USER is a
+  // link) names the same physical file as an allowlist entry but never matched it
+  // (public issue #1951, @hjbrandt, @bnkath2o). Compare realpaths on BOTH sides
+  // and hand back the ALLOWLIST spelling, never the resolved one, so the gate's
+  // vocabulary is unchanged: this widens accepted spellings, not allowed files.
+  // A traversal or a foreign path resolves to something no entry resolves to.
+  const real = realpathLenient(normalized);
+  return allowed.find((a) => realpathLenient(a) === real) ?? null;
 }
 
 export function isKnownProposalKind(k: string): k is ProposalTargetKind {
@@ -302,41 +352,7 @@ export interface ProposalItem {
   source_session?: string;
 }
 
-// ── LIFEOS-PRIVATE (skill-lesson) ── (fenced for trivial upstream rebase; see #1450)
-/**
- * Provenance stamp for a captured skill-lesson. A lesson is a first-class fact,
- * so it carries what produced it: the moment, the session, the model, and the
- * objective signal. The signal is what re-verification re-runs — a lesson stays
- * trusted only as long as the thing that produced it can be re-run.
- */
-export interface SkillLessonProvenance {
-  ts: string;                 // when the lesson was captured (ISO-8601)
-  session_id?: string;        // originating session
-  model?: string;             // model that authored the lesson
-  signal: string;             // objective signal that triggered capture (mirrors item.signal)
-}
-
-/**
- * A lesson a skill learned about itself during a run, bound for that skill's
- * own `Gotchas` / `Best Practices` section. Tier C, propose-only: it queues to
- * pending-proposals.jsonl and is applied later via CreateSkill's ImproveSkill
- * after human approval. It NEVER edits skill content autonomously — skill files
- * are Tier D (untouchable) and stay that way.
- */
-export interface SkillLessonItem {
-  type: "skill-lesson";
-  skill: string;              // originating skill name/slug (from the attribution join)
-  target_section: string;     // "Gotchas" | "Best Practices"
-  lesson: string;             // the proposed gotcha/lesson text
-  signal: string;             // objective signal, e.g. "low-rating:3", "tool-failure:x4", "isc-fail-then-pass"
-  signal_hash: string;        // dedup key = hash(skill + signal); future dedup + rate-cap key on this
-  confidence: number;         // 0..1
-  provenance: SkillLessonProvenance;
-  source_session?: string;
-}
-// ── END LIFEOS-PRIVATE ──
-
-export type TypedItem = MemoryItem | IdeaItem | KnowledgeItem | ProposalItem | SkillLessonItem; // LIFEOS-PRIVATE: | SkillLessonItem (see #1450)
+export type TypedItem = MemoryItem | IdeaItem | KnowledgeItem | ProposalItem;
 
 export interface TypeRegistryEntry {
   /** Resolve where an item of this type is persisted. Throws on item-shape errors. */
@@ -354,8 +370,11 @@ export interface TypeRegistryEntry {
 // ── Helpers ──
 
 const SLUG_RE = /[^a-z0-9]+/g;
-function slugify(s: string): string {
-  return s.trim().toLowerCase().replace(SLUG_RE, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "untitled";
+// Exported for LIFEOS/TOOLS/MemoryTypes.test.ts — the Unicode cases used to run
+// against a copy of this body, so reverting the NFKD fix here left them green.
+export function slugify(s: string): string {
+  // Strip diacritics first so "ação" → "acao", not "a-o" (public issue #2131, @drpaulobernardy).
+  return s.trim().toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "").replace(SLUG_RE, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "untitled";
 }
 
 function entityTypeToSubdir(et: EntityType): string {
@@ -415,37 +434,18 @@ const _REGISTRY: Record<MemoryTypeName, TypeRegistryEntry> = {
     write_mode: "queue",
     description: "Low-confidence identity-doctrine edit queued for principal approval.",
   },
-  // ── LIFEOS-PRIVATE (skill-lesson) ── (fenced for trivial upstream rebase; see #1450)
-  "skill-lesson": {
-    // Propose-only, like `proposal`, but on its OWN queue file (see
-    // PENDING_SKILL_LESSONS_PATH). The eventual target is the originating skill's
-    // SKILL.md (Gotchas), applied by ImproveSkill on human approval — never a
-    // direct write here, and never by the autonomous reviewer.
-    storage_path_resolver: (item) => {
-      if (item.type !== "skill-lesson") throw new Error(`Type mismatch: expected 'skill-lesson', got '${(item as any).type}'`);
-      if (!item.skill)  throw new Error("Skill-lesson item missing required 'skill' field");
-      if (!item.lesson) throw new Error("Skill-lesson item missing required 'lesson' field");
-      return PENDING_SKILL_LESSONS_PATH;
-    },
-    load_timing: "surface-only",
-    tier: "C",
-    write_mode: "queue",
-    description: "A lesson a skill learned about itself, queued for approval before landing in that skill's Gotchas. Propose-only.",
-  },
-  // ── END LIFEOS-PRIVATE ──
 };
 
 /** Frozen registry. Mutation attempts fail (strict mode throws, sloppy silently no-ops). */
 export const TYPE_REGISTRY: Readonly<Record<MemoryTypeName, Readonly<TypeRegistryEntry>>> =
   Object.freeze({
-    memory:         Object.freeze(_REGISTRY.memory),
-    idea:           Object.freeze(_REGISTRY.idea),
-    knowledge:      Object.freeze(_REGISTRY.knowledge),
-    proposal:       Object.freeze(_REGISTRY.proposal),
-    "skill-lesson": Object.freeze(_REGISTRY["skill-lesson"]), // LIFEOS-PRIVATE (see #1450)
+    memory:    Object.freeze(_REGISTRY.memory),
+    idea:      Object.freeze(_REGISTRY.idea),
+    knowledge: Object.freeze(_REGISTRY.knowledge),
+    proposal:  Object.freeze(_REGISTRY.proposal),
   });
 
-export const ALL_TYPES: readonly MemoryTypeName[] = Object.freeze(["memory", "idea", "knowledge", "proposal", "skill-lesson"] as const); // LIFEOS-PRIVATE: "skill-lesson" (see #1450)
+export const ALL_TYPES: readonly MemoryTypeName[] = Object.freeze(["memory", "idea", "knowledge", "proposal"] as const);
 
 // ── Public lookups ──
 
@@ -474,8 +474,8 @@ function smokeTest(): number {
     else    { fail++; console.error(`  ✗ ${name}${detail ? ` — ${detail}` : ""}`); }
   };
 
-  // 1. All five types are registered
-  check("registry has 5 types", ALL_TYPES.length === 5);
+  // 1. All four types are registered
+  check("registry has 4 types", ALL_TYPES.length === 4);
   for (const t of ALL_TYPES) check(`type '${t}' registered`, !!TYPE_REGISTRY[t]);
 
   // 2. Tier orthogonality — each type declares its tier
@@ -483,21 +483,18 @@ function smokeTest(): number {
   check("idea → tier B",   TYPE_REGISTRY.idea.tier === "B");
   check("knowledge → tier B", TYPE_REGISTRY.knowledge.tier === "B");
   check("proposal → tier C", TYPE_REGISTRY.proposal.tier === "C");
-  check("skill-lesson → tier C", TYPE_REGISTRY["skill-lesson"].tier === "C"); // LIFEOS-PRIVATE
 
   // 3. Write-mode discipline
   check("memory → set-overwrite", TYPE_REGISTRY.memory.write_mode === "set-overwrite");
   check("idea → append",          TYPE_REGISTRY.idea.write_mode === "append");
   check("knowledge → append",     TYPE_REGISTRY.knowledge.write_mode === "append");
   check("proposal → queue",       TYPE_REGISTRY.proposal.write_mode === "queue");
-  check("skill-lesson → queue",   TYPE_REGISTRY["skill-lesson"].write_mode === "queue"); // LIFEOS-PRIVATE
 
   // 4. Load timing
   check("memory → always",          TYPE_REGISTRY.memory.load_timing === "always");
   check("idea → on-relevance",      TYPE_REGISTRY.idea.load_timing === "on-relevance");
   check("knowledge → on-relevance", TYPE_REGISTRY.knowledge.load_timing === "on-relevance");
   check("proposal → surface-only",  TYPE_REGISTRY.proposal.load_timing === "surface-only");
-  check("skill-lesson → surface-only", TYPE_REGISTRY["skill-lesson"].load_timing === "surface-only"); // LIFEOS-PRIVATE
 
   // 5. Path resolution — memory routes by actor
   const memPrincipal = resolveStoragePath({ type: "memory", actor: "principal", content: "RULE: x" });
@@ -527,26 +524,6 @@ function smokeTest(): number {
   });
   check("proposal → pending-proposals.jsonl", prop === PENDING_PROPOSALS_PATH, prop);
 
-  // 8b. Path resolution — skill-lesson also queues to pending-proposals.jsonl
-  // ── LIFEOS-PRIVATE (skill-lesson) ──
-  const lesson = resolveStoragePath({
-    type: "skill-lesson",
-    skill: "_EXAMPLE_SKILL",
-    target_section: "Gotchas",
-    lesson: "verify command surface against installed binary, not docs",
-    signal: "low-rating:3",
-    signal_hash: "abc123",
-    confidence: 0.7,
-    provenance: { ts: "2026-07-09T00:00:00Z", signal: "low-rating:3" },
-  });
-  check("skill-lesson → pending-skill-lessons.jsonl (own queue, not proposals)", lesson === PENDING_SKILL_LESSONS_PATH, lesson);
-  check("skill-lesson queue != identity-proposal queue", PENDING_SKILL_LESSONS_PATH !== PENDING_PROPOSALS_PATH);
-  let lessonMissingRejected = false;
-  try { resolveStoragePath({ type: "skill-lesson", skill: "", target_section: "Gotchas", lesson: "x", signal: "s", signal_hash: "h", confidence: 0.5, provenance: { ts: "t", signal: "s" } } as any); }
-  catch { lessonMissingRejected = true; }
-  check("skill-lesson with empty skill rejected", lessonMissingRejected);
-  // ── END LIFEOS-PRIVATE ──
-
   // 9. Unknown type detection
   check("unknown type rejected", !isKnownType("not_a_type"));
   check("'memory' is known type", isKnownType("memory"));
@@ -565,17 +542,6 @@ function smokeTest(): number {
     mutationBlocked = true;
   }
   check("ISC-160: TYPE_REGISTRY is frozen against mutation", mutationBlocked);
-
-  // ── LIFEOS-PRIVATE (skill-lesson) ──
-  // 10b. Shallow-freeze guard: the nested skill-lesson entry is frozen too, so
-  // its tier/write_mode can't be mutated at runtime past the top-level freeze.
-  let nestedFrozen = false;
-  try {
-    (TYPE_REGISTRY["skill-lesson"] as any).tier = "A";
-    nestedFrozen = TYPE_REGISTRY["skill-lesson"].tier === "C";
-  } catch { nestedFrozen = true; }
-  check("skill-lesson registry entry is frozen (nested, not just top-level)", nestedFrozen);
-  // ── END LIFEOS-PRIVATE ──
 
   // 11. Bad-actor rejection
   let actorRejected = false;
@@ -605,14 +571,14 @@ function smokeTest(): number {
     PROPOSAL_KIND_TO_FILES.identity.includes(PRINCIPAL_IDENTITY_PATH) &&
     PROPOSAL_KIND_TO_FILES.identity.includes(DA_IDENTITY_PATH));
   check("style → WRITINGSTYLE only", PROPOSAL_KIND_TO_FILES.style.length === 1 && PROPOSAL_KIND_TO_FILES.style[0] === WRITINGSTYLE_PATH);
-  check("operational-rule → OPERATIONAL_RULES only", PROPOSAL_KIND_TO_FILES["operational-rule"][0] === OPERATIONAL_RULES_PATH);
+  check("operational-rule → OPERATIONAL_PREFERENCES only", PROPOSAL_KIND_TO_FILES["operational-rule"][0] === OPERATIONAL_PREFERENCES_PATH);
 
   // 14. Reverse inference: target_file → kind
   check("infer: PRINCIPAL_IDENTITY → identity",   inferProposalKind(PRINCIPAL_IDENTITY_PATH) === "identity");
   check("infer: DA_IDENTITY → identity",          inferProposalKind(DA_IDENTITY_PATH) === "identity");
   check("infer: WRITINGSTYLE → style",            inferProposalKind(WRITINGSTYLE_PATH) === "style");
   check("infer: DEFINITIONS → definition",        inferProposalKind(DEFINITIONS_PATH) === "definition");
-  check("infer: OPERATIONAL_RULES → operational-rule", inferProposalKind(OPERATIONAL_RULES_PATH) === "operational-rule");
+  check("infer: OPERATIONAL_PREFERENCES → operational-rule", inferProposalKind(OPERATIONAL_PREFERENCES_PATH) === "operational-rule");
   check("infer: PROJECTS → projects",             inferProposalKind(PROJECTS_PATH) === "projects");
   check("infer: CONTACTS → contacts",             inferProposalKind(CONTACTS_PATH) === "contacts");
   check("infer: unknown path defaults to identity (legacy compat)",
@@ -622,12 +588,42 @@ function smokeTest(): number {
   check("pin: tilde-prefixed DA_IDENTITY pins to the absolute canonical path",
     pinProposalTargetFile("identity", "~/.claude/LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md") === DA_IDENTITY_PATH);
   check("pin: out-of-set identity path still rejected after normalization",
-    pinProposalTargetFile("identity", "~/.claude/evil.md") === null);
+pinProposalTargetFile("identity", "~/.claude/evil.md") === null); // Test fixture path; not shipped.
+  // 2026-08-19: the reviewer emits repo-relative target_file paths. This suite
+  // only ever exercised the ~-prefixed spelling, so it stayed green while every
+  // such proposal was rejected as "not an allowed target".
+  check("pin: repo-relative identity path resolves (DA_IDENTITY)",
+    pinProposalTargetFile("identity", "LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md") === DA_IDENTITY_PATH);
+  check("pin: repo-relative identity path resolves (PRINCIPAL_IDENTITY)",
+    pinProposalTargetFile("identity", "LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md") === PRINCIPAL_IDENTITY_PATH);
+  check("pin: repo-relative traversal still rejected",
+    pinProposalTargetFile("identity", "LIFEOS/../../../etc/passwd") === null);
+  // public issues #1951 (@hjbrandt, @bnkath2o) + #2047 (@aveneri): the trimmed,
+  // LIFEOS-relative (USER/...), and symlink-target spellings all name the same
+  // allowlisted file, and every one of them must come back as the ALLOWLIST spelling.
+  check("pin: whitespace-padded target trims",
+    pinProposalTargetFile("identity", "  LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md \n") === DA_IDENTITY_PATH);
+  check("pin: LIFEOS-relative USER/... resolves (DA_IDENTITY)",
+    pinProposalTargetFile("identity", "USER/DIGITAL_ASSISTANT/DA_IDENTITY.md") === DA_IDENTITY_PATH);
+  check("pin: LIFEOS-relative traversal still rejected",
+    pinProposalTargetFile("identity", "USER/../../etc/passwd") === null);
+  check("infer: LIFEOS-relative target infers its kind",
+    inferProposalKind("USER/CONFIG/OPERATIONAL_PREFERENCES.md") === "operational-rule");
+  {
+    let realUser: string | null = null;
+    try { realUser = realpathSync(pathJoin(LIFEOS_DIR, "USER")); } catch { /* no USER dir on this machine: the two checks below are moot */ }
+    if (realUser) {
+      check("pin: symlink-target spelling returns the allowlist spelling",
+        pinProposalTargetFile("identity", pathJoin(realUser, "DIGITAL_ASSISTANT", "DA_IDENTITY.md")) === DA_IDENTITY_PATH);
+      check("pin: symlink-target sibling outside the set still rejected",
+        pinProposalTargetFile("identity", pathJoin(realUser, "evil.md")) === null);
+    }
+  }
 
   // 14b. pinProposalTargetFile — single-file kinds pin (supplied path ignored),
   //      identity validates within its set, out-of-set identity → null (reject).
   check("pin: operational-rule ignores a hallucinated path → canonical",
-    pinProposalTargetFile("operational-rule", "/Users/anyone/LifeOS/USER/CONFIG/OPERATIONAL_RULES.md") === OPERATIONAL_RULES_PATH);
+    pinProposalTargetFile("operational-rule", "/opt/hallucinated/LifeOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md") === OPERATIONAL_PREFERENCES_PATH);
   check("pin: style ignores any supplied path → canonical",
     pinProposalTargetFile("style", "/tmp/whatever.md") === WRITINGSTYLE_PATH);
   check("pin: identity keeps an in-set path (PRINCIPAL_IDENTITY)",
