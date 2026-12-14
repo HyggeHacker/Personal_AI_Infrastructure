@@ -1,7 +1,6 @@
 // The pinned cf, installed once per version into a LifeOS-owned cache and run by its full path.
-// `bunx <pin>` re-links one shared temp dir on every call, so two overlapping calls broke each
-// other about 1 in 6 times ("Failed to link cf: EEXIST", a dist module not found); three Vector
-// deploys failed on it in a row (2026-10-17). An installed bin is never re-linked by a caller.
+// Concurrent `bunx <pin>` calls can race while re-linking their shared temporary directory.
+// An installed bin is never re-linked by a caller.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -17,15 +16,23 @@ export function cfCacheDir(pkg: string, root = DEFAULT_ROOT): string {
 }
 
 /**
+ * The argv that runs an installed cf bin. The bin starts with `#!/usr/bin/env node`, so on a host with no
+ * Node (a Bun-only Linux install) it is handed to Bun, which runs it unchanged (public issue #3068, @MaswekGit).
+ */
+export function cfArgv(bin: string, nodeOnPath: boolean): string[] {
+  return nodeOnPath ? [bin] : [process.execPath, bin];
+}
+
+/**
  * The argv prefix that runs the pinned cf: its installed bin, by full path (launchd has no
  * ~/.bun/bin on PATH). A missing version is installed into a private temp dir and renamed into
  * place in one step, so a concurrent caller never sees a half-installed copy; the loser of an
  * install race keeps the winner's copy.
  */
-export function cfCommand(pkg: string, root = DEFAULT_ROOT): string[] {
+export function cfCommand(pkg: string, root = DEFAULT_ROOT, nodeOnPath: boolean = Bun.which("node") !== null): string[] {
   const dir = cfCacheDir(pkg, root);
   const bin = join(dir, "node_modules", ".bin", "cf");
-  if (existsSync(bin)) return [bin];
+  if (existsSync(bin)) return cfArgv(bin, nodeOnPath);
   mkdirSync(dirname(dir), { recursive: true });
   const tmp = mkdtempSync(`${dir}.tmp-`);
   try {
@@ -43,5 +50,5 @@ export function cfCommand(pkg: string, root = DEFAULT_ROOT): string[] {
     rmSync(tmp, { recursive: true, force: true });
   }
   invariant(existsSync(bin), `cf bin missing after install: ${bin}`);
-  return [bin];
+  return cfArgv(bin, nodeOnPath);
 }

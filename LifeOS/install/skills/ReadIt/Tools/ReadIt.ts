@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * ReadIt.ts — read a piece of content aloud in the DA's Fish Audio voice.
+ * ReadIt.ts — read a piece of content aloud in the DA's ElevenLabs voice.
  *
  *   bun ReadIt.ts read  (--file <path> | --text "<text>" | stdin) [--title "<t>"] [--voice <profile>]
  *   bun ReadIt.ts stop | pause | resume | status
@@ -11,14 +11,16 @@
  * and returns. The player synthesizes the remaining chunks while earlier ones play, so the read starts
  * within seconds no matter how long the piece is. `stop`/`pause`/`resume`/`status` act on the state file.
  *
- * Voice: LIFEOS_CONFIG.toml [da.voices.reader] when it has a fish_reference_id, else [da.voices.main];
- * `--voice <name>` picks any profile with a fish_reference_id, or `principal` for the principal's clone.
- * Speech goes through FishTTS.ts (Drama 3; tags like [sigh] and <emphasis> pass through).
- * Key: FISH_API_KEY from the env file. Playback: macOS `afplay`. A headless channel (no
+ * Voice: LIFEOS_CONFIG.toml [da.voices.reader] when it exists, else [da.voices.main];
+ * `--voice <name>` picks any [da.voices.*] profile, or `principal` for the principal's clone.
+ * Speech goes through ElevenTTS.ts (eleven_v4; bracket audio tags like [sighs] pass through, paired angle tags are dropped).
+ * The audio plays exactly as rendered: no gain, tempo stretch or re-encode (ElevenLabs voice ISA ISC-15).
+ * Key: ELEVENLABS_API_KEY from the env file. Playback: macOS `afplay`; Windows `ffplay` (no pause there). A headless channel (no
  * terminal identity, or LIFEOS_NOTIFICATION_CHANNEL=headless) never plays: the tool prints a skipped line
  * and exits 0. Audio and state live under ~/Library/Caches/LifeOS/ReadIt ($XDG_CACHE_HOME/lifeos-readit elsewhere).
  * Pure pieces (stripMarkdown, chunkText, applyPronunciations, state I/O) are exported for tests.
  */
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
@@ -28,14 +30,13 @@ import { getEnvPath } from "../../../LIFEOS/TOOLS/Paths.ts";
 import { loadLifeosConfig, type LifeosVoiceSettings } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { getNotificationChannel } from "../../../hooks/lib/notification-channel.ts";
-import { fishSpeak, resolveFishVoice } from "../../../LIFEOS/TOOLS/FishTTS.ts";
-import { PAIRED_TAGS } from "../../../LIFEOS/TOOLS/VoiceTags.ts";
+import { elevenSpeak, resolveElevenVoice, type ElevenVoice } from "../../../LIFEOS/TOOLS/ElevenTTS.ts";
 
-/** Per-request character cap. Fish takes at most 2,500 characters per request; this stays under it and keeps the first chunk fast. */
+/** Per-request character cap. Well under ElevenLabs' 10,000-character request limit; it keeps each synthesis quick. */
 export const CHUNK_CAP = 2400;
 
-/** A Fish voice: the reference id and the profile's pace (Fish prosody speed). */
-export interface VoiceSettings { reference_id: string; speed?: number }
+/** An ElevenLabs voice: the voice id and its voice settings, resolved when the read starts and stored with the run. */
+export type VoiceSettings = Extract<ElevenVoice, { voiceId: string }>;
 export interface ReadState {
   title: string;
   runDir: string;
@@ -55,7 +56,7 @@ export interface ReadState {
 export function stripMarkdown(input: string): string {
   let t = input.replace(/\r\n?/g, "\n");
   t = t.replace(/```[\s\S]*?```/g, "\n");                       // fenced code blocks, content included
-  t = t.replace(new RegExp(`<(?!/?(?:${PAIRED_TAGS.join("|")})>)[^>\\n]+>`, "g"), ""); // html tags; Drama 3 paired tags stay
+  t = t.replace(/<[^>\n]+>/g, "");                                // html tags and paired angle tags; v4 has no paired tags
   t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, "");                     // images
   t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");                  // links → text
   t = t.replace(/https?:\/\/\S+/g, "");                           // bare urls
@@ -74,7 +75,7 @@ export function stripMarkdown(input: string): string {
   return t.trim();
 }
 
-// Pronunciation is the one LifeOS pass (LIFEOS/TOOLS/Pronounce.ts); fishSpeak runs it on every chunk, so ReadIt never
+// Pronunciation is the one LifeOS pass (LIFEOS/TOOLS/Pronounce.ts); elevenSpeak runs it on every chunk, so ReadIt never
 // runs its own. The names stay exported for importers.
 export { applyPronunciations } from "../../../LIFEOS/TOOLS/Pronounce.ts";
 export { principalPronunciations as loadPronunciations } from "../../../LIFEOS/TOOLS/Pronounce.ts";
@@ -123,18 +124,22 @@ export function chunkText(text: string, cap = CHUNK_CAP): string[] {
 // ---------- voice ----------
 
 export function toVoiceSettings(v: LifeosVoiceSettings | undefined, name: string): VoiceSettings {
-  invariant(v?.fishReferenceId, `no fish_reference_id for [da.voices.${name}] in LIFEOS_CONFIG.toml`);
-  return { reference_id: v.fishReferenceId, speed: v.fishSpeed };
+  invariant(v?.voiceId, `no voice_id for [da.voices.${name}] in LIFEOS_CONFIG.toml`);
+  const settings = Object.fromEntries(Object.entries({ stability: v.stability, similarity_boost: v.similarityBoost, style: v.style, use_speaker_boost: v.useSpeakerBoost }).filter(([, x]) => x !== undefined));
+  return Object.keys(settings).length ? { voiceId: v.voiceId, settings } : { voiceId: v.voiceId };
 }
 
-/** `principal` → the principal's clone; [da.voices.<name>] when asked; else reader when it has a Fish voice; else main. */
-export function pickVoice(name?: string, voices: Record<string, LifeosVoiceSettings | undefined> = loadLifeosConfig().da.voices): VoiceSettings {
-  if (name === "principal") return { reference_id: resolveFishVoice("principal").referenceId };
+/** `principal` → the principal's clone; [da.voices.<name>] when asked; else reader when it exists; else main. */
+export function pickVoice(name?: string, voices: Record<string, LifeosVoiceSettings | undefined> = loadLifeosConfig().da.voices, env: NodeJS.ProcessEnv = process.env): VoiceSettings {
+  if (name === "principal") {
+    const r = resolveElevenVoice("principal", env);
+    return { voiceId: r.voiceId, settings: r.settings, ...(r.modelId ? { modelId: r.modelId } : {}) };
+  }
   if (name) {
     invariant(voices[name], `no [da.voices.${name}] profile in LIFEOS_CONFIG.toml`);
     return toVoiceSettings(voices[name], name);
   }
-  return voices.reader?.fishReferenceId ? toVoiceSettings(voices.reader, "reader") : toVoiceSettings(voices.main, "main");
+  return voices.reader?.voiceId ? toVoiceSettings(voices.reader, "reader") : toVoiceSettings(voices.main, "main");
 }
 
 function envValue(key: string): string {
@@ -146,13 +151,41 @@ function envValue(key: string): string {
 }
 
 export async function synthesize(text: string, voice: VoiceSettings, outPath: string, deps: { fetch?: typeof fetch; apiKey?: string } = {}): Promise<void> {
-  const apiKey = deps.apiKey ?? process.env.FISH_API_KEY ?? envValue("FISH_API_KEY");
-  const audio = await fishSpeak(text, { voice: { referenceId: voice.reference_id }, speed: voice.speed, apiKey, fetch: deps.fetch });
-  invariant(audio.length > 1000, "Fish returned an empty audio body");
+  const apiKey = deps.apiKey ?? process.env.ELEVENLABS_API_KEY ?? envValue("ELEVENLABS_API_KEY");
+  const audio = await elevenSpeak(text, { voice, apiKey, fetch: deps.fetch });
+  invariant(audio.length > 1000, "ElevenLabs returned an empty audio body");
   writeFileSync(outPath, audio);
 }
 
 // ---------- state ----------
+
+// ---------- playback ----------
+
+/** How one platform plays a chunk: the player argv prefix, the duration probe, and whether pause works. */
+export interface PlaybackPlan { player: string; playerArgs: string[]; probe: string; canPause: boolean; hideWindows: boolean }
+
+/**
+ * macOS plays with afplay. Windows plays with ffplay, the player Pulse's voice server uses off macOS, and
+ * measures with ffprobe; both are resolved from PATH to a full path, because a bare-name spawn on Windows can
+ * run a same-named program from the current folder first. Bun on Windows has no SIGSTOP/SIGCONT, so pause is
+ * off there. Every other platform is refused with the reason.
+ */
+export function playbackPlan(os: NodeJS.Platform, which: (bin: string) => string | null): PlaybackPlan | { error: string } {
+  if (os === "darwin") return { player: "afplay", playerArgs: [], probe: "ffprobe", canPause: true, hideWindows: false };
+  if (os === "win32") {
+    const ffplay = which("ffplay");
+    const ffprobe = which("ffprobe");
+    if (!ffplay || !ffprobe) return { error: "playback needs ffplay and ffprobe on the PATH (both part of ffmpeg): winget install Gyan.FFmpeg" };
+    return { player: ffplay, playerArgs: ["-nodisp", "-autoexit", "-loglevel", "quiet"], probe: ffprobe, canPause: false, hideWindows: true };
+  }
+  return { error: "playback needs macOS afplay or Windows ffplay; other platforms are not wired yet" };
+}
+
+function currentPlan(): PlaybackPlan {
+  const plan = playbackPlan(platform(), (bin) => Bun.which(bin));
+  if ("error" in plan) throw new Error(plan.error);   // an expected, operator-visible failure, not an invariant
+  return plan;
+}
 
 export function cacheRoot(): string {
   // Elsewhere: the owner-only XDG cache root, never the shared /tmp (the audio is what the DA just said; round-22 audit).
@@ -190,10 +223,10 @@ function killQuietly(pid?: number, sig: NodeJS.Signals = "SIGTERM"): void {
   try { process.kill(pid, sig); } catch { /* already gone */ }
 }
 
-async function probeDuration(path: string): Promise<number> {
+async function probeDuration(path: string, plan: PlaybackPlan): Promise<number> {
   let p: ReturnType<typeof Bun.spawn>;
   try {
-    p = Bun.spawn(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], { stdout: "pipe", stderr: "pipe" });
+    p = Bun.spawn([plan.probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], { stdout: "pipe", stderr: "pipe", windowsHide: plan.hideWindows });
   } catch {
     throw new Error("ffprobe not found: install ffmpeg (brew install ffmpeg) so ReadIt can measure the first chunk");
   }
@@ -235,7 +268,7 @@ function stopCurrent(root: string): ReadState | null {
 
 async function cmdRead(args: string[]): Promise<void> {
   if (isHeadless()) { console.log("skipped: headless channel, nothing played"); return; }
-  invariant(platform() === "darwin", "playback needs macOS afplay; other platforms are not wired yet");
+  const plan = currentPlan();   // before any paid synthesis
   const raw = await readInput(args);
   const title = argValue(args, "--title") ?? raw.trim().split("\n")[0].replace(/^#+\s*/, "").slice(0, 80) ?? "untitled";
   const spoken = stripMarkdown(raw);
@@ -257,7 +290,7 @@ async function cmdRead(args: string[]): Promise<void> {
   let first: number;
   try {
     await synthesize(chunks[0], voice, chunkPath(runDir, 0));
-    first = await probeDuration(chunkPath(runDir, 0));
+    first = await probeDuration(chunkPath(runDir, 0), plan);
     invariant(first > 0, "first chunk has no playable duration");
   } catch (e) {
     const s = readState(root);
@@ -270,7 +303,7 @@ async function cmdRead(args: string[]): Promise<void> {
   // State first: the player reads it as soon as it starts and exits when it does not match its runDir.
   state.status = "playing";
   writeState(state, root);
-  const child = spawn(process.execPath, [import.meta.path, "play", "--dir", runDir], { detached: true, stdio: "ignore", env: process.env });
+  const child = spawn(process.execPath, [import.meta.path, "play", "--dir", runDir], { detached: true, stdio: "ignore", env: process.env, windowsHide: plan.hideWindows });
   invariant(child.pid, "player did not start");
   child.unref();
   const started = readState(root);
@@ -287,6 +320,7 @@ async function cmdRead(args: string[]): Promise<void> {
 async function cmdPlay(args: string[]): Promise<void> {
   const runDir = argValue(args, "--dir");
   invariant(runDir && existsSync(runDir), "play needs --dir <runDir>");
+  const plan = currentPlan();
   const root = cacheRoot();
   const { chunks, voice } = JSON.parse(readFileSync(join(runDir, "chunks.json"), "utf8")) as { chunks: string[]; voice: VoiceSettings };
   let current: ReturnType<typeof spawn> | null = null;
@@ -322,14 +356,14 @@ async function cmdPlay(args: string[]): Promise<void> {
       if (w.status !== "paused") break;
       await Bun.sleep(200);
     }
-    current = spawn("afplay", [chunkPath(runDir, i)], { stdio: "ignore" });
+    current = spawn(plan.player, [...plan.playerArgs, chunkPath(runDir, i)], { stdio: "ignore", windowsHide: plan.hideWindows });
     const st = readState(root);
     if (!st || st.runDir !== runDir || st.status === "stopped") {   // replaced or stopped between the wait and the spawn
       killQuietly(current.pid, "SIGKILL");
       return;
     }
     st.current = i; st.afplayPid = current.pid; writeState(st, root);
-    if (st.status === "paused") killQuietly(current.pid, "SIGSTOP");   // paused between the wait and the spawn
+    if (st.status === "paused" && plan.canPause) killQuietly(current.pid, "SIGSTOP");   // paused between the wait and the spawn
     await new Promise<void>((resolve) => current!.on("exit", () => resolve()));
     current = null;
   }
@@ -346,6 +380,8 @@ function cmdStop(): void {
 function cmdPause(): void {
   const s = readState(cacheRoot());
   if (!s || s.status !== "playing") { console.log("nothing playing"); return; }
+  const plan = playbackPlan(platform(), (bin) => Bun.which(bin));
+  if ("error" in plan || !plan.canPause) { console.log(`pause is not available on this platform; still playing: ${s.title} (chunk ${s.current + 1}/${s.chunks}). Use stop to end it.`); return; }
   killQuietly(s.afplayPid, "SIGSTOP");
   s.status = "paused"; writeState(s);
   console.log(`paused: ${s.title} (chunk ${s.current + 1}/${s.chunks})`);

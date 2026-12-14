@@ -14,10 +14,11 @@
  * Every write asserts its invariants, resolves its target with realpathSync
  * before the boundary check, and goes through a temp file and a rename.
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, sep } from "node:path";
 import { invariant } from "../../TOOLS/Invariant.ts";
+import { redact } from "../../TOOLS/lib/Boundary.ts";
 import { DATA_CLASSES, type DataClass } from "./format.ts";
 import { ensureInside, readLedger, writeFileAtomic, type LedgerRecord } from "./ledger.ts";
 
@@ -33,6 +34,8 @@ export interface StepValues {
   output?: unknown;
   /** Tail of a failed command step's stderr in an unattended run (ISC-282); never written to the ledger. */
   stderr?: string;
+  /** Tail of a failed command step's stdout in an unattended run (ISC-359): tools name their failure there as JSON. */
+  stdout?: string;
 }
 
 export interface StoreResult {
@@ -63,7 +66,12 @@ function writeStepFile(root: string, runId: string, stepId: string, dataClass: D
   invariant(realpathSync(dir).startsWith(realpathSync(root) + sep), `Artifact directory resolves outside the store: ${dir}`);
   ensureInside(dir, path, "Artifact store run directory");
   invariant(values.stderr === undefined || typeof values.stderr === "string", "A stored stderr tail must be text");
-  const text = JSON.stringify({ schema: 1, run_id: runId, step: stepId, data_class: dataClass, input: values.input ?? null, output: values.output ?? null, ...(values.stderr ? { stderr: values.stderr } : {}) });
+  invariant(values.stdout === undefined || typeof values.stdout === "string", "A stored stdout tail must be text");
+  // ISC-1498: a command's tails are free text that can hold a secret; the store redacts them itself, whoever calls it.
+  const stderr = values.stderr ? redact(values.stderr) : undefined;
+  const stdout = values.stdout ? redact(values.stdout) : undefined;
+  invariant((stderr === undefined || redact(stderr) === stderr) && (stdout === undefined || redact(stdout) === stdout), "A stored tail is already redacted");
+  const text = JSON.stringify({ schema: 1, run_id: runId, step: stepId, data_class: dataClass, input: values.input ?? null, output: values.output ?? null, ...(stderr ? { stderr } : {}), ...(stdout ? { stdout } : {}) });
   invariant(text !== undefined, "Step values could not be serialized");
   writeFileAtomic(path, text);
   return path;
@@ -83,7 +91,7 @@ export function readStepValues(root: string, runId: string, stepId: string): (St
   const target = realpathSync(path);
   if (!target.startsWith(real + sep)) return null;
   const parsed = JSON.parse(readFileSync(target, "utf8"));
-  return { input: parsed.input, output: parsed.output, data_class: parsed.data_class, ...(typeof parsed.stderr === "string" ? { stderr: parsed.stderr } : {}) };
+  return { input: parsed.input, output: parsed.output, data_class: parsed.data_class, ...(typeof parsed.stderr === "string" ? { stderr: parsed.stderr } : {}), ...(typeof parsed.stdout === "string" ? { stdout: parsed.stdout } : {}) };
 }
 
 /**
@@ -99,15 +107,32 @@ export function pruneStore(root: string, now: number = Date.now(), retentionDays
   for (const name of readdirSync(root)) {
     if (!RUN_ID_RE.test(name)) continue;
     const path = join(root, name);
+    // One lstat per entry: a real (non-symlink) directory directly inside the resolved root cannot resolve outside it,
+    // so a second stat and path resolution would add filesystem work for every directory.
     const info = lstatSync(path);
     if (info.isSymbolicLink() || !info.isDirectory()) continue;
-    const target = realpathSync(path);
-    if (!target.startsWith(real + sep)) continue;
-    if (now - statSync(target).mtimeMs <= retentionDays * DAY_MS) continue;
+    if (now - info.mtimeMs <= retentionDays * DAY_MS) continue;
+    const target = join(real, name);
     rmSync(target, { recursive: true, force: true });
     removed.push(name);
   }
   return removed;
+}
+
+/** How often a run may sweep the store: retention is measured in days, so an hourly sweep loses nothing. */
+export const PRUNE_EVERY_MS = 3_600_000;
+
+/**
+ * Sweeps the store at most once per PRUNE_EVERY_MS across every run on the machine, using a stamp file in the store.
+ * Write the stamp before sweeping so concurrent runs can skip the directory walk.
+ */
+export function pruneStoreIfDue(root: string, now: number = Date.now(), everyMs: number = PRUNE_EVERY_MS): string[] {
+  if (!existsSync(root)) return [];
+  const stamp = join(root, ".last-prune");
+  if (existsSync(stamp) && now - statSync(stamp).mtimeMs < everyMs) return [];
+  writeFileSync(stamp, new Date(now).toISOString());
+  utimesSync(stamp, now / 1000, now / 1000);
+  return pruneStore(root, now);
 }
 
 /* ── Definition snapshots ───────────────────────────────────────────────── */

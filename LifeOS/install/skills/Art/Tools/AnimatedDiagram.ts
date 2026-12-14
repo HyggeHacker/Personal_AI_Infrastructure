@@ -41,7 +41,7 @@ export type Shape = "box" | "pill" | "circle" | "cylinder" | "diamond" | "none";
 export type Route = "curve" | "hv" | "vh";
 
 export interface DiagramNode { id: string; label: string; sub?: string; x: number; y: number; w: number; h: number; shape?: Shape; tone?: Tone; step: number; fontSize?: number; /** "top" heads a container node so child nodes can sit inside it. */ labelAlign?: "center" | "top" }
-export interface DiagramEdge { from: string; to: string; label?: string; tone?: Tone; flow?: boolean; dashed?: boolean; bend?: number; route?: Route; step: number }
+export interface DiagramEdge { from: string; to: string; label?: string; tone?: Tone; flow?: boolean; dashed?: boolean; bend?: number; route?: Route; /** false draws the line with no arrowhead: a bracket or comparison, not a flow. Default true. */ arrow?: boolean; step: number }
 export interface DiagramInsight { text: string; x: number; y: number; maxWidth?: number; tone?: Exclude<Tone, "ink">; step: number }
 export interface DiagramSpec {
   /** The wedge-serif title and subtitle tiers. Required unless `untitled` names why the image carries none. */
@@ -63,10 +63,18 @@ export interface DiagramSpec {
   strokeScale?: number;
   /** Multiplies label, edge-label and insight type sizes. Default 1. */
   typeScale?: number;
+  /** Multiplies the title and subtitle sizes, moving the subtitle down with the title. A figure read at phone width wants about 1.6. Default 1. */
+  titleScale?: number;
+  /** Multiplies insight type on top of typeScale, so the payoff line can outweigh the labels. A figure read at phone width wants about 1.7. Default 1. */
+  insightScale?: number;
+  /** Wrap each insight in the house asterisks. Default true; false draws the line clean (a news figure, where literal asterisks read as a typo). */
+  insightMarks?: boolean;
   /** A node's `sub` line size as a share of its label size (0.5–1). Default 0.62; a figure shown small, such as a page figure, wants about 0.75. */
   subScale?: number;
   /** Palette overrides, so a diagram can sit on a page's own colors (a dark site, a brand). Keys: ground, ink, charcoal (sub lines), purple, teal, paper (box fill), purpleFill, tealFill, signature. Default: DiagramTheme.json over the shipped neutral palette. */
   theme?: Partial<Palette>;
+  /** Per-diagram font faces, same shape as DiagramFonts.json (roles: title, subtitle, label, insight, signature; each { path, weight?, style? }). A role named here replaces that role's face from the install file for this diagram only, so one install can draw for more than one brand. */
+  fonts?: Partial<Record<Role, { path: string; weight?: number; style?: "normal" | "italic" }>>;
   /** Opacity of the underdrawing: a faint copy of the finished diagram the ink draws over, so no frame is ever blank (first frame, exports, loop seam). 0 turns it off. Default 0.13. */
   ghost?: number;
 }
@@ -111,7 +119,8 @@ export function validateSpec(raw: unknown): Required<Pick<DiagramSpec, "width" |
   if (width / height < 1.4) problems.push(`aspect ${width}x${height} is below 1.4; technical diagrams span the full page width (16:9 or 21:9)`);
   if (!Number.isInteger(fps) || fps < 12 || fps > 60) problems.push(`fps must be 12..60, got ${fps}`);
   if (!(hold >= 1.5 && hold <= 15)) problems.push(`hold must be 1.5..15 s, got ${hold}`);
-  for (const k of ["strokeScale", "typeScale"] as const) if (s[k] !== undefined && !(s[k]! >= 0.5 && s[k]! <= 3)) problems.push(`${k} must be 0.5..3, got ${s[k]}`);
+  if (s.insightMarks !== undefined && typeof s.insightMarks !== "boolean") problems.push(`insightMarks must be true or false, got ${JSON.stringify(s.insightMarks)}`);
+  for (const k of ["strokeScale", "typeScale", "titleScale", "insightScale"] as const) if (s[k] !== undefined && !(s[k]! >= 0.5 && s[k]! <= 3)) problems.push(`${k} must be 0.5..3, got ${s[k]}`);
   for (const [key, value] of Object.entries(s.theme ?? {})) {
     if (!(key in PALETTE)) problems.push(`theme.${key} is not a palette key (${Object.keys(PALETTE).join(", ")})`);
     else if (typeof value !== "string" || !COLOR.test(value)) problems.push(`theme.${key} must be #rrggbb or rgb()/rgba(), got ${value}`);
@@ -120,8 +129,12 @@ export function validateSpec(raw: unknown): Required<Pick<DiagramSpec, "width" |
       try { colourToHex(value); } catch (e) { problems.push(`theme.ground: ${(e as Error).message}`); }
     }
   }
-  // The three type tiers are the TechnicalDiagrams look; a diagram without its title block reads as a bare flowchart
-  // (principal directive, 2026-10-25: in-post diagrams shipped with no title or subtitle). Only a blog header or a deck slide omits it.
+  if (s.fonts !== undefined) {
+    if (typeof s.fonts !== "object" || s.fonts === null || Array.isArray(s.fonts)) problems.push(`fonts must be an object of font roles (${ROLES.join(", ")})`);
+    else for (const key of Object.keys(s.fonts)) if (!(ROLES as readonly string[]).includes(key)) problems.push(`fonts.${key} is not a font role (${ROLES.join(", ")})`);
+  }
+  // The title block is part of the TechnicalDiagrams type hierarchy. A header or deck can omit it when
+  // the surrounding layout already carries the heading.
   if (s.untitled !== undefined && !["blog-header", "deck"].includes(s.untitled)) problems.push(`untitled must be "blog-header" or "deck", got ${s.untitled}`);
   if (!s.untitled && !(s.title?.trim() && s.subtitle?.trim())) problems.push('title and subtitle are required (the wedge-serif tiers); set untitled: "blog-header" or "deck" only when the page or slide carries the title');
   if (s.untitled && (s.title || s.subtitle)) problems.push(`untitled: "${s.untitled}" carries no title block, but title or subtitle is set`);
@@ -142,6 +155,8 @@ export function validateSpec(raw: unknown): Required<Pick<DiagramSpec, "width" |
     if (n.shape && !["box", "pill", "circle", "cylinder", "diamond", "none"].includes(n.shape)) problems.push(`${at}: unknown shape ${n.shape}`);
     if (n.tone && !["ink", "purple", "teal"].includes(n.tone)) problems.push(`${at}: unknown tone ${n.tone}`);
     if (!Number.isInteger(n.step) || n.step < 1) problems.push(`${at}: step must be an integer ≥ 1`);
+    // fontSize lands in a style attribute as-is, so only a plain number may reach it.
+    if (n.fontSize !== undefined && !(typeof n.fontSize === "number" && n.fontSize >= 8 && n.fontSize <= 200)) problems.push(`${at}: fontSize must be a number 8..200, got ${JSON.stringify(n.fontSize)}`);
   }
   for (const [i, e] of (s.edges ?? []).entries()) {
     const at = `edge ${i} (${e?.from}→${e?.to})`;
@@ -159,6 +174,8 @@ export function validateSpec(raw: unknown): Required<Pick<DiagramSpec, "width" |
     if (!n.text?.trim()) problems.push(`insight ${i}: text is required`);
     if (!Number.isFinite(n.x) || !Number.isFinite(n.y) || n.x < 0 || n.y < 0 || n.x > width || n.y > height) problems.push(`insight ${i}: x,y must sit inside the frame`);
     if (!Number.isInteger(n.step) || n.step < 1) problems.push(`insight ${i}: step must be an integer ≥ 1`);
+    // maxWidth lands in a style attribute as-is, so only a plain number may reach it.
+    if (n.maxWidth !== undefined && !(typeof n.maxWidth === "number" && n.maxWidth >= 40 && n.maxWidth <= width)) problems.push(`insight ${i}: maxWidth must be a number 40..${width}, got ${JSON.stringify(n.maxWidth)}`);
   }
   if (problems.length) throw new DiagramError(`invalid diagram spec:\n- ${problems.join("\n- ")}`);
   return { ...s, width, height, fps, hold, signature };
@@ -341,10 +358,11 @@ export function loadUserTheme(path = themeConfigPath()): Partial<Palette> {
   return out;
 }
 
-export type DiagramFonts = { faces: FontFaceSpec[]; stacks: Record<Role, string>; code?: string };
+/** `titleStyle` is the configured title face's own style ("normal" unless it names italic), so an upright display face is never slanted by the browser. */
+export type DiagramFonts = { faces: FontFaceSpec[]; stacks: Record<Role, string>; titleStyle: "normal" | "italic"; code?: string };
 
-/** Every role's face: the install's DiagramFonts.json where it names one, the bundled stand-in otherwise, plus the code role for backticked spans. */
-export function loadFontFaces(path = fontConfigPath(), opts: RoleOptions = {}): DiagramFonts {
+/** Every role's face: the spec's own `fonts` where it names one, else the install's DiagramFonts.json, else the bundled stand-in, plus the code role for backticked spans. */
+export function loadFontFaces(path = fontConfigPath(), opts: RoleOptions = {}, specFonts: DiagramSpec["fonts"] = {}): DiagramFonts {
   const stacks = { ...FALLBACK } as Record<Role, string>;
   let parsed: unknown = {};
   if (existsSync(path)) try {
@@ -353,23 +371,27 @@ export function loadFontFaces(path = fontConfigPath(), opts: RoleOptions = {}): 
     throw new DiagramError(`${path} is not valid JSON: ${(e as Error).message}`);
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new DiagramError(`${path} must hold a JSON object of font roles (${ROLES.join(", ")})`);
-  const cfg = parsed as Partial<Record<Role, { path: string; weight?: number; style?: "normal" | "italic" }>>;
+  const cfg = { ...(parsed as NonNullable<DiagramSpec["fonts"]>), ...specFonts };
   const faces: FontFaceSpec[] = [];
+  let titleStyle: "normal" | "italic" = "normal";
   for (const role of ROLES) {
     const c = cfg[role];
+    const source = specFonts?.[role] === undefined ? path : "spec fonts";
     if (c === undefined) {
       const [pkg, family] = STAND_IN[role];
       for (const f of bundledFaces(pkg, family, [400, 700], opts)) if (!faces.some((x) => x.family === f.family && x.weight === f.weight)) faces.push(f);
       stacks[role] = `"${family}", ${FALLBACK[role]}`;
       continue;
     }
-    if (typeof c !== "object" || c === null || typeof c.path !== "string" || !c.path) throw new DiagramError(`${path}: "${role}" must be { "path": "<font file>", "weight"?, "style"? }`);
+    if (typeof c !== "object" || c === null || typeof c.path !== "string" || !c.path) throw new DiagramError(`${source}: "${role}" must be { "path": "<font file>", "weight"?, "style"? }`);
+    if (c.style !== undefined && c.style !== "normal" && c.style !== "italic") throw new DiagramError(`${source}: "${role}" style must be "normal" or "italic", got ${JSON.stringify(c.style)}`);
+    if (role === "title") titleStyle = c.style ?? "normal";
     faces.push({ family: FAMILY[role], path: c.path, weight: c.weight ?? 400, style: c.style ?? "normal" });
     stacks[role] = `"${FAMILY[role]}", ${FALLBACK[role]}`;
   }
   const code = roleFaces("code", opts);
   faces.push(...code.faces);
-  return { faces, stacks, code: `"${code.family}", monospace` };
+  return { faces, stacks, titleStyle, code: `"${code.family}", monospace` };
 }
 
 // ── Composition ─────────────────────────────────────────────────────────────
@@ -381,12 +403,12 @@ const rich = (t: string) => esc(t).replace(/`([^`]+)`/g, (_m, c: string) => `<co
 export interface Built { html: string; duration: number; holdStart: number }
 
 /** The composition HTML. Pure: the same spec and fonts give the same bytes. */
-export function buildHtml(raw: unknown, fonts: DiagramFonts = { faces: [], stacks: { ...FALLBACK } }, signer = "DA"): Built {
+export function buildHtml(raw: unknown, fonts: DiagramFonts = { faces: [], stacks: { ...FALLBACK }, titleStyle: "normal" }, signer = "DA"): Built {
   const s = validateSpec(raw);
   const P: Palette = { ...PALETTE, ...(s.theme ?? {}) };
   const STROKE: Record<Tone, string> = { ink: P.ink, purple: P.purple, teal: P.teal };
   const FILL: Record<Tone, string> = { ink: P.paper, purple: P.purpleFill, teal: P.tealFill };
-  const W = s.width, H = s.height, k = W / 1920, sc = s.strokeScale ?? 1, ty = s.typeScale ?? 1;
+  const W = s.width, H = s.height, k = W / 1920, sc = s.strokeScale ?? 1, ty = s.typeScale ?? 1, ts = s.titleScale ?? 1, is = s.insightScale ?? 1;
   const sw = (n: number) => f(n * sc);
   const px = (n: number) => `${Math.round(n * k)}px`;
   const byId = new Map(s.nodes.map((n) => [n.id, n]));
@@ -430,9 +452,10 @@ export function buildHtml(raw: unknown, fonts: DiagramFonts = { faces: [], stack
         svg.push(`<mask id="${sel}-m" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><path id="${sel}-line" class="draw" d="${g.flow}" pathLength="1" stroke="#fff" stroke-width="${sw(30)}" fill="none"/></mask>`);
         svg.push(`<path d="${g.flow}" mask="url(#${sel}-m)" stroke="${STROKE[tone]}" stroke-width="${sw(4.8)}" stroke-dasharray="${sw(16)} ${sw(14)}" fill="none" stroke-linecap="butt"/>`);
       } else svg.push(`<path id="${sel}-line" class="draw" d="${g.line}" pathLength="1" stroke="${STROKE[tone]}" stroke-width="${sw(4.8)}" fill="none" stroke-linecap="round"/>`);
-      svg.push(`<path id="${sel}-arrow" class="draw" d="${g.arrow}" pathLength="1" stroke="${STROKE[tone]}" stroke-width="${sw(5.2)}" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`);
+      const head = e.arrow !== false;
+      if (head) svg.push(`<path id="${sel}-arrow" class="draw" d="${g.arrow}" pathLength="1" stroke="${STROKE[tone]}" stroke-width="${sw(5.2)}" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`);
       tw.push(`tl.to("#${sel}-line", { strokeDashoffset: 0, duration: ${PACE.edgeDraw}, ease: "power2.inOut" }, ${f(et)});`);
-      tw.push(`tl.to("#${sel}-arrow", { strokeDashoffset: 0, duration: ${PACE.arrowDraw}, ease: "power2.out" }, ${f(et + PACE.edgeDraw - 0.05)});`);
+      if (head) tw.push(`tl.to("#${sel}-arrow", { strokeDashoffset: 0, duration: ${PACE.arrowDraw}, ease: "power2.out" }, ${f(et + PACE.edgeDraw - 0.05)});`);
       if (e.flow) {
         svg.push(`<path id="${sel}-flow" d="${g.flow}" pathLength="1" stroke="${P.ground}" stroke-width="${sw(2.6)}" fill="none" stroke-dasharray="0.035 0.065" stroke-dashoffset="0" opacity="0"/>`);
         flows.push({ sel: `#${sel}-flow`, at: et + PACE.edgeDraw + PACE.arrowDraw });
@@ -446,9 +469,9 @@ export function buildHtml(raw: unknown, fonts: DiagramFonts = { faces: [], stack
     });
     insights.forEach((n, i) => {
       if (n.step !== step) return;
-      const sel = `i-${i}`, color = n.tone === "teal" ? P.teal : P.purple;
-      html.push(`<div id="${sel}" class="insight clip" data-start="0" data-duration="DUR" data-track-index="5" style="left:${n.x}px;top:${n.y}px;${n.maxWidth ? `max-width:${n.maxWidth}px;` : ""}color:${color}">*${rich(n.text)}*</div>`);
-      tw.push(`tl.fromTo("#${sel}", { clipPath: "inset(-20% 100% -20% 0%)" }, { clipPath: "inset(-20% 0% -20% 0%)", duration: ${PACE.insightWrite}, ease: "power1.inOut" }, ${f(cursor + 0.1)});`);
+      const sel = `i-${i}`, color = n.tone === "teal" ? P.teal : P.purple, marks = s.insightMarks === false ? "" : "*";
+      html.push(`<div id="${sel}" class="insight clip" data-start="0" data-duration="DUR" data-track-index="5" style="left:${n.x}px;top:${n.y}px;${n.maxWidth ? `max-width:${n.maxWidth}px;` : ""}color:${color}">${marks}${rich(n.text)}${marks}</div>`);
+      tw.push(`tl.fromTo("#${sel}", { clipPath: "inset(-20% 100% -20% -4%)" }, { clipPath: "inset(-20% -8% -20% -4%)", duration: ${PACE.insightWrite}, ease: "power1.inOut" }, ${f(cursor + 0.1)});`);
       cursor += PACE.insightWrite * 0.7;
     });
     t = cursor + PACE.stepGap;
@@ -491,13 +514,13 @@ body { margin: 0; background: ${P.ground}; }
 #art, #ghost { position: absolute; inset: 0; }
 svg { position: absolute; inset: 0; }
 .draw { stroke-dasharray: 1 1; stroke-dashoffset: 1; }
-#title, #g-title { position: absolute; left: ${px(80)}; top: ${px(56)}; margin: 0; font-family: ${fonts.stacks.title}; font-style: italic; font-weight: 400; font-size: ${px(66)}; line-height: 1.05; color: ${P.ink}; }
-#subtitle, #g-subtitle { position: absolute; left: ${px(82)}; top: ${px(138)}; margin: 0; font-family: ${fonts.stacks.subtitle}; font-size: ${px(30)}; color: ${P.charcoal}; }
+#title, #g-title { position: absolute; left: ${px(80)}; top: ${px(56)}; margin: 0; font-family: ${fonts.stacks.title}; font-style: ${fonts.titleStyle}; font-weight: 400; font-size: ${px(66 * ts)}; line-height: 1.05; color: ${P.ink}; }
+#subtitle, #g-subtitle { position: absolute; left: ${px(82)}; top: ${px(56 + 82 * ts)}; margin: 0; font-family: ${fonts.stacks.subtitle}; font-size: ${px(30 * ts)}; color: ${P.charcoal}; }
 .label { position: absolute; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; box-sizing: border-box; padding: 8px 14px; font-family: ${fonts.stacks.label}; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; line-height: 1.1; }
 .label small { margin-top: 6px; font-weight: 400; text-transform: none; letter-spacing: 0; color: ${P.charcoal}; }
 .edge-label { position: absolute; transform: translate(-50%, -50%); padding: 2px 6px; background: ${P.ground}; border-radius: 4px; font-family: ${fonts.stacks.label}; font-size: ${px(22 * ty)}; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }
 code { font-family: ${fonts.code ?? "ui-monospace, monospace"}; font-weight: 600; text-transform: none; letter-spacing: 0; font-size: 0.92em; font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
-.insight { position: absolute; font-family: ${fonts.stacks.insight}; font-style: italic; font-weight: 700; font-size: ${px(30 * ty)}; line-height: 1.15; }
+.insight { position: absolute; font-family: ${fonts.stacks.insight}; font-style: italic; font-weight: 700; font-size: ${px(30 * ty * is)}; line-height: 1.15; }
 #signature, #g-signature { position: absolute; right: ${px(64)}; bottom: ${px(34)}; font-family: ${fonts.stacks.signature}; font-size: ${px(52)}; color: ${P.signature}; transform: rotate(-4deg); }
 </style>
 </head>
@@ -530,7 +553,7 @@ export async function build(specPath: string, dir: string, force = false): Promi
   const spec = Object.keys(userTheme).length && raw && typeof raw === "object" && !Array.isArray(raw)
     ? { ...raw, theme: { ...userTheme, ...((raw as DiagramSpec).theme ?? {}) } }
     : raw;
-  const built = buildHtml(spec, loadFontFaces(), getDAName());
+  const built = buildHtml(spec, loadFontFaces(undefined, {}, (spec as DiagramSpec).fonts), getDAName());
   const project = resolve(dir), index = join(project, "index.html");
   if (existsSync(index) && !force) throw new DiagramError(`${index} exists; pass --force to rebuild it`);
   invariant(built.html.includes('data-composition-id="main"') && built.html.includes('window.__timelines'), "diagram HTML lost its root or timeline registration");
@@ -595,7 +618,7 @@ export async function pinPaletteColour(palette: string, colour: string): Promise
 /**
  * ffmpeg filter that rotates a loop to begin at `startAt`: the tail from startAt, then the head up to it.
  * A GIF's first frame is its face everywhere it is not playing (Keynote edit view and exports, PDFs, link
- * previews), so the loop opens on the finished picture rather than the bare underdrawing (2026-10-01, a Keynote deck export).
+ * previews), so the loop opens on the finished picture.
  */
 export function rotationFilter(startAt: number): string {
   invariant(Number.isFinite(startAt) && startAt > 0, `rotation needs a positive start, got ${startAt}`);
@@ -610,6 +633,14 @@ export async function encodeGif(project: string, opts: GifOptions): Promise<{ mp
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) throw new DiagramError(`--name must be a lowercase slug, got "${name}"`, true);
   if (!Number.isInteger(width) || width < 320 || width > 1920) throw new DiagramError(`--width must be 320..1920, got ${width}`, true);
   if (!Number.isInteger(fps) || fps < 8 || fps > 30) throw new DiagramError(`--fps must be 8..30, got ${fps}`, true);
+  // palette and colors are written into the ffmpeg filter graph, so only the known values may reach it.
+  if (opts.palette !== undefined && opts.palette !== "diff" && opts.palette !== "full") throw new DiagramError(`palette must be "diff" or "full", got ${JSON.stringify(opts.palette)}`, true);
+  if (!Number.isInteger(colors) || colors < 4 || colors > 256) throw new DiagramError(`colors must be an integer 4..256, got ${JSON.stringify(colors)}`, true);
+  if (!Number.isFinite(opts.posterAt) || opts.posterAt < 0) throw new DiagramError("posterAt must be a finite nonnegative number", true);
+  if (opts.startAt !== undefined && (!Number.isFinite(opts.startAt) || opts.startAt < 0)) {
+    throw new DiagramError("startAt must be a finite nonnegative number", true);
+  }
+  if (opts.ground !== undefined) colourToHex(opts.ground);
   const out = join(project, "Out"), mp4 = join(out, `${name}.mp4`), gifPath = join(out, `${name}.gif`), poster = join(out, `${name}-poster.png`);
   mkdirSync(out, { recursive: true });
   // Re-encoding a GIF needs no new render when the MP4 is newer than the composition.

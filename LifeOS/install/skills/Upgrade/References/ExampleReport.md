@@ -1,5 +1,7 @@
 # Upgrade — Example Report
 
+**Contents:** 📊 Summary · ⏭️ Skipped Content · 🔍 Sources Processed
+
 Reference example only, not loaded into the intent at runtime. Consult when uncertain about the canonical output shape. It shows the core sections; a real report also carries every other section in `OutputFormat.md` § Section order.
 
 ---
@@ -62,8 +64,6 @@ Everything interesting we found, ranked by how cool it is.
 ```typescript
 return { decision: "allow", additionalContext: "WARNING: Protected file." };
 ```
-
-**Applies To:** `hooks/SecurityValidator.hook.ts`
 
 ---
 

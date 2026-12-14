@@ -9,11 +9,11 @@
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
+import { getClaudeDir } from "../TOOLS/Paths";
 
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 export const QUESTIONS_DIR = process.env.SOCRATES_QUESTIONS_DIR ?? join(CLAUDE, "LIFEOS/USER/SOCRATES/questions");
 
 export const DOMAINS = ["security", "financial", "infra", "ownership", "operations", "health", "content", "prediction", "personal"] as const;
@@ -56,6 +56,8 @@ export interface Question {
    *  feed on its own output. The question still
    *  ticks and still shows on the Socrates board; it just never becomes an entry. */
   route?: "achilles" | "none";
+  /** How a failure reads on the phone (Alert.ts): the check's name and a template over {instance}, {value}, {value:days}. */
+  alert?: { name: string; says?: string };
 }
 
 const SECRET_SHAPES =

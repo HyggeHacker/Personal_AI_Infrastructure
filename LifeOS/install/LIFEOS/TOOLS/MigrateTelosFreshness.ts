@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.6
+ * @version 1.0.3.8
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -15,12 +15,10 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *
  *   1. Backup TELOS.md to TELOS/Backups/TELOS-YYYYMMDD-HHMMSS.md
  *   2. Add YAML frontmatter at top: last_updated, last_updated_by
- *   3. Insert <!-- updated: SEED_DATE by:migration --> immediately after every H2
+ *   3. Insert <!-- updated: YYYY-MM-DD by:migration --> immediately after every H2
  *   4. Verify substantive content unchanged via sha256 of stripped content
  *
- * SEED_DATE defaults to 2026-05-01 (the unified-TELOS consolidation date — the
- * honest "when was this last touched in its current form" answer). Sections
- * mature naturally from there.
+ * Seed new markers with the date of the migration in UTC.
  *
  * Idempotent: running twice is safe but skips already-migrated sections.
  *
@@ -29,11 +27,12 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   bun ~/.claude/LIFEOS/TOOLS/MigrateTelosFreshness.ts --dry-run  # show diff
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from "fs";
+import { writeFileSync, existsSync, mkdirSync, copyFileSync } from "fs";
 import { createHash } from "crypto";
 import { join } from "path";
 import { homedir } from "node:os";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { readTextLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -47,8 +46,6 @@ const LIFEOS_DIR = getLifeosDir();
 const TELOS_PATH = join(LIFEOS_DIR, "USER", "TELOS", "TELOS.md");
 const BACKUP_DIR = join(LIFEOS_DIR, "USER", "TELOS", "Backups");
 
-const SEED_DATE = "2026-05-01";
-const SEED_ISO = "2026-05-01T00:00:00-07:00";
 const MARKER_RE = /<!--\s*updated:\s*\d{4}-\d{2}-\d{2}/;
 
 function strippedHash(s: string): string {
@@ -65,11 +62,13 @@ function strippedHash(s: string): string {
 
 function migrate(dryRun: boolean): void {
   if (!existsSync(TELOS_PATH)) {
-    console.error(`TELOS not found: ${TELOS_PATH}`);
-    process.exit(1);
+    console.log("TELOS is not set up yet.");
+    return;
   }
 
-  const original = readFileSync(TELOS_PATH, "utf-8");
+  const seedIso = new Date().toISOString();
+  const seedDate = seedIso.slice(0, 10);
+  const original = readTextLf(TELOS_PATH);
   const originalHash = strippedHash(original);
 
   // ─── Backup ───
@@ -87,12 +86,12 @@ function migrate(dryRun: boolean): void {
   if (!content.startsWith("---\n")) {
     const frontmatter =
       `---\n` +
-      `last_updated: ${SEED_ISO}\n` +
+      `last_updated: ${seedIso}\n` +
       `last_updated_by: migration\n` +
       `convention: telos-freshness-v1\n` +
       `---\n\n`;
     content = frontmatter + content;
-    console.log(`+ frontmatter (last_updated: ${SEED_ISO})`);
+    console.log(`+ frontmatter (last_updated: ${seedIso})`);
   } else {
     console.log(`= frontmatter already present`);
   }
@@ -116,7 +115,7 @@ function migrate(dryRun: boolean): void {
       continue;
     }
 
-    out.push(`<!-- updated: ${SEED_DATE} by:migration -->`);
+    out.push(`<!-- updated: ${seedDate} by:migration -->`);
     added++;
   }
   content = out.join("\n");

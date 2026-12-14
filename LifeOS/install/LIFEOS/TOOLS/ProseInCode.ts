@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.5
+ * @version 1.0.1.9
  * ProseInCode — fails on doctrine prose living inside source comments.
  *
  * BLE exempts `.ts`, which is right for code and wrong for the essays that collect above it:
@@ -17,7 +17,7 @@
  * not to delete it.
  *
  * Usage:
- *   bun LIFEOS/TOOLS/ProseInCode.ts [path ...]   scan (default: hooks, LIFEOS, skills, test)
+ *   bun LIFEOS/TOOLS/ProseInCode.ts [path ...]   scan (default: DEFAULT_SCAN below; test files are skipped)  public issue #2725, @drpaulobernardy
  *   bun LIFEOS/TOOLS/ProseInCode.ts --self-test  prove the scanner detects a seeded violation
  *   bun LIFEOS/TOOLS/ProseInCode.ts --json       machine-readable output
  *
@@ -27,6 +27,7 @@
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { isOutOfScope } from "./lib/CheckScope";
 
 const ROOT = getClaudeDir();
 const DEFAULT_SCAN = ["hooks", "LIFEOS/TOOLS", "LIFEOS/ATLAS", "LIFEOS/PULSE/modules", "skills"];
@@ -48,7 +49,7 @@ const RULES: Array<{ kind: Kind; re: RegExp; why: string }> = [
   // thing being superseded.
   { kind: "SUPERSEDED", re: /\bsupersed(?:es|ed|ing)\b[^\n]*(?:\d{4}-\d{2}-\d{2}|\bv\d+\.\d+|\bdirective\b|\bbaseline\b|\.tsx?\b)/i, why: "a superseded directive asserted in code drifts from the rule file that owns it" },
   { kind: "SUPERSEDED", re: /\b(?:BASELINE|baseline) \(\d{4}-\d{2}-\d{2}/, why: "dated baseline — policy, not data" },
-  { kind: "SUPERSEDED", re: /\bprincipal directive\b/i, why: "doctrine belongs in OPERATIONAL_PREFERENCES, cited not restated" },
+  { kind: "SUPERSEDED", re: /\bprincipal directive\b/i, why: "doctrine belongs in PREFERENCES, cited not restated" },
   { kind: "SUPERSEDED", re: /\bRETIRED \d{4}-\d{2}-\d{2}\b/, why: "retirement notice — the retirement registry owns this" },
   // Narrow deliberately: "the item was deleted mid-stage" describes runtime behavior and is
   // code, not history. A tombstone is the same phrase ANCHORED to a date, version, or symbol.
@@ -106,7 +107,7 @@ function walk(dir: string, acc: string[] = []): string[] {
     const p = join(dir, e);
     let st;
     try { st = statSync(p); } catch { continue; } // dangling symlink — not this tool's problem
-    if (st.isDirectory()) walk(p, acc);
+    if (st.isDirectory()) { if (!isOutOfScope(relative(ROOT, p))) walk(p, acc); } // the shared /ic scope list (public issue #3298)
     else if (/\.tsx?$/.test(e) && !/\.(test|spec)\.tsx?$/.test(e)) acc.push(p);
   }
   return acc;
@@ -115,7 +116,7 @@ function walk(dir: string, acc: string[] = []): string[] {
 function selfTest(): number {
   const seeded = [
     "/**",
-    " * BASELINE (2026-07-11, principal directive — supersedes every prior decision).",
+    " * BASELINE (2026-07-11) — supersedes every prior decision.",
     " * History: this FLIPPED the earlier fact. The former ALIAS record was deleted.",
     " */",
     "export const X = 1;",

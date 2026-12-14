@@ -14,7 +14,8 @@ fail() {
 }
 
 list=$(mktemp "${TMPDIR:-/tmp}/lifeos-secrets-guard.XXXXXX") || fail "could not create a temp file to list the staged paths; refusing to commit unchecked."
-trap 'rm -f "$list"' EXIT
+tmpl=; report=
+trap 'rm -f "$list" ${tmpl:+"$tmpl"} ${report:+"$report"}' EXIT
 trap 'exit 1' HUP INT TERM
 
 # Classification is git's own pathspec matching over whole paths, so a filename boundary is never
@@ -38,13 +39,28 @@ fi
 
 # Secret-shaped values in any staged text file (cheap shape check, redacted output).
 # A leak exits 3; anything else non-zero means the scan did not complete.
+# The report is gitleaks' own, written through a template that names only file, line and rule, with --redact=100 on
+# top, so a refusal says what blocked it without ever carrying the value; both temp files go with the trap.
 command -v gitleaks >/dev/null 2>&1 ||
   fail "gitleaks is not on PATH, so the staged diff cannot be scanned for secret-shaped values; refusing to commit unchecked. Install it: brew install gitleaks"
-gitleaks protect --staged --no-banner --redact=100 --exit-code 3 >/dev/null 2>&1
+tmpl=$(mktemp "${TMPDIR:-/tmp}/lifeos-secrets-guard-tmpl.XXXXXX") || fail "could not create a temp file for the gitleaks report template; refusing to commit unchecked."
+report=$(mktemp "${TMPDIR:-/tmp}/lifeos-secrets-guard-report.XXXXXX") || fail "could not create a temp file for the gitleaks report; refusing to commit unchecked."
+printf '%s\n' '{{ range . }}    {{ .File }}:{{ .StartLine }}  {{ .RuleID }}' '{{ end }}' >"$tmpl" ||
+  fail "could not write the gitleaks report template; refusing to commit unchecked."
+gitleaks protect --staged --no-banner --redact=100 --exit-code 3 \
+  --report-format template --report-template "$tmpl" --report-path "$report" >/dev/null 2>&1
 rc=$?
 case $rc in
   0) ;;
-  3) fail "gitleaks found a secret-shaped value in the staged diff. Run: gitleaks protect --staged --redact=100" ;;
+  3)
+    echo "✗ lifeos-secrets-guard: gitleaks found a secret-shaped value in the staged diff; each finding (file:line  rule, values redacted):" >&2
+    if [ -s "$report" ]; then
+      grep -v '^[[:space:]]*$' "$report" >&2
+    else
+      echo "    (gitleaks wrote no finding lines; run: gitleaks protect --staged --redact=100)" >&2
+    fi
+    echo "  Move each value out of the file (secrets live in the sealed .env, read through LoadSecrets.ts), restage, and commit again." >&2
+    exit 1 ;;
   *) fail "gitleaks could not complete the staged scan (exit $rc); refusing to commit unchecked. Run: gitleaks protect --staged --redact=100" ;;
 esac
 
@@ -53,5 +69,41 @@ esac
 scan="$(git rev-parse --show-toplevel)/LIFEOS/TOOLS/githooks/StagedLeakScan.ts"
 if [ -f "$scan" ]; then
   bun "$scan" || exit 1
+fi
+
+# Release findings this commit itself adds (Release ISA ISC-249): a shipped file whose new import loads a file the
+# release does not ship. (A hook staged without +x is no finding: the export sets +x on every shipped hook, ISC-253.) delta.ts judges the tree this commit would write
+# (it follows the GIT_INDEX_FILE git hands the hook) against HEAD, so a finding already in HEAD never refuses a
+# commit. Exit 1 is a finding, printed with its fix; any other non-zero means delta could not decide and, like the
+# checks above, refuses rather than passing the commit unchecked. A tree without delta.ts commits as before.
+delta="$(git rev-parse --show-toplevel)/private-maintenance-tooling-not-included/Release/delta.ts"
+if [ -f "$delta" ]; then
+  command -v bun >/dev/null 2>&1 ||
+    fail "bun is not on PATH, so the release delta cannot run; refusing to commit unchecked."
+  bun "$delta"
+  rc=$?
+  case $rc in
+    0) ;;
+    1) fail "this commit adds the release finding(s) above; fix them and commit again. Findings already in HEAD never block a commit." ;;
+    *) fail "the release delta could not decide (exit $rc); refusing to commit unchecked. Run: bun $delta" ;;
+  esac
+fi
+
+# Criterion IDs this commit newly duplicates in an ISA.md (shared-ISA ISC-7, at commit time as well as at merge).
+# IsaMerge.ts staged compares each staged ISA.md (the GIT_INDEX_FILE git hands the hook) with its HEAD version, and
+# mid-merge with MERGE_HEAD's, so an ID already duplicated there never refuses a commit; only a new one does. Exit 1
+# is a finding, printed as file, ID and lines; any other non-zero means it could not decide and refuses, like the
+# checks above. --no-env-file: the check reads git and nothing else. A tree without IsaMerge.ts commits as before.
+isamerge="$(git rev-parse --show-toplevel)/LIFEOS/TOOLS/IsaMerge.ts"
+if [ -f "$isamerge" ]; then
+  command -v bun >/dev/null 2>&1 ||
+    fail "bun is not on PATH, so the ISA duplicate-ID check cannot run; refusing to commit unchecked."
+  bun --no-env-file "$isamerge" staged
+  rc=$?
+  case $rc in
+    0) ;;
+    1) fail "this commit gives an ISA criterion ID (above) to a second, different criterion; renumber the new one to the next free ID. IDs already duplicated at HEAD never block a commit." ;;
+    *) fail "the ISA duplicate-ID check could not decide (exit $rc); refusing to commit unchecked. Run: bun $isamerge staged" ;;
+  esac
 fi
 exit 0

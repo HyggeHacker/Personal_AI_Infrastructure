@@ -13,9 +13,11 @@ import { readFileSync } from "fs"
 import { parse } from "smol-toml"
 import { SignJWT, importPKCS8 } from "jose"
 import { homedir } from "node:os";
+import { claudeChildEnv } from "../../TOOLS/lib/ClaudeChildEnv"
+import { claudeDirFor } from "../../TOOLS/Paths"
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-const PULSE_DIR = join(HOME, ".claude", "LIFEOS", "PULSE")
+const PULSE_DIR = join(claudeDirFor(process.env, HOME), "LIFEOS", "PULSE")
 const STATE_FILE = join(PULSE_DIR, "state", "work-token.json")
 
 // ── Worker Config (from PULSE.toml [worker] section) ──
@@ -279,15 +281,10 @@ async function executeWork(issue: Issue, config: WorkerConfig): Promise<{ output
 
   const claudePath = Bun.which("claude") ?? join(HOME, ".local", "bin", "claude")
   // BILLING: subscription, not API. Remove --bare (forces ANTHROPIC_API_KEY),
-  // strip the key from inherited env (bun auto-loads .env). See
-  // feedback_claude_bare_flag_forces_api_billing.md.
-  const env: Record<string, string> = { ...process.env } as Record<string, string>
-  delete env.ANTHROPIC_API_KEY
-  // Headless subprocess: never the desktop voice channel (2026-08-14 leak).
-  // Unset AND `desktop` collapse to headless (public issue #1975, @emarcelcom).
-  env.LIFEOS_NOTIFICATION_CHANNEL = !env.LIFEOS_NOTIFICATION_CHANNEL || env.LIFEOS_NOTIFICATION_CHANNEL === "desktop"
-    ? "headless"
-    : env.LIFEOS_NOTIFICATION_CHANNEL
+  // strip the key from inherited env (bun auto-loads .env): with the key present the
+  // CLI would bill the API instead of the subscription.
+  // One rule for every headless claude child (public issue #2525, @drpaulobernardy).
+  const env = claudeChildEnv(process.env) as Record<string, string>
   // public PR #2120, @pai-scaffolde: replace --setting-sources '' with --safe-mode
   const proc = Bun.spawn(
     [claudePath, "--print", "--model", "sonnet", "--tools", "", "--output-format", "text", "--safe-mode", "--system-prompt", ""],

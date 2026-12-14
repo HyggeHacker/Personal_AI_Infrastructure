@@ -27,15 +27,17 @@
  * "unknown" (labelEngine). For a caller registered in the judgment layer's registry, earnedStatus counts only labels from the
  * engine answering now, and an "unknown" label never counts, so unknown history never earns enforce on Clef-omni.
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { invariant } from "../Invariant.ts";
 import { getLifeosDir } from "../Paths.ts";
-import { liveEngineId, readRegistry, thresholdRows, type CallerRegistry } from "../../ASSAY/Registry.ts";
+import { callerEngineId, liveEngineId, readRegistry, thresholdRows, type CallerRegistry } from "../../ASSAY/Registry.ts";
 import { receiptDir, type ProofFinding, type ProofReceipt, type ProofTier } from "./ProofReceipt.ts";
+import { withKernelLock } from "./LedgerCore";
+import { openPrivateAppend } from "./NoFollowWrite";
 
 export const LABEL_SOURCES = ["principal", "proxy"] as const;
 export const LABEL_KINDS = ["check", "artifact", "reaction"] as const;
@@ -67,13 +69,41 @@ export type Label = {
   from_label?: string;
   /** On a check label naming caller+question: the engine whose verdict this label judged (labelEngine reads old rows). */
   engine?: string;
+  /** The scored calibration run and judge chain this right/wrong observation belongs to. */
+  calibration_run?: string;
+  calibration_chain?: string;
+  /** On a check label: the engine's probability that the check passes (Glance p(met)) on the case it judged, so tune can sweep a cut from labels (#3097). */
+  probability?: number;
+  /** On a check label from a compiled intent criterion: intentCriterionKey of the bullet it judged (#3094, #3095), so the label stays with that bullet. */
+  criterion?: string;
   note?: string;
   by: string;
 };
 /** `id` is optional and additive: a caller that derives a stable id makes its write idempotent (an existing id is returned, never appended again). */
 export type LabelInput = Omit<Label, "v" | "id" | "ts"> & { ts?: string; id?: string };
 
-export type LabelQuery = { caller: string; question: string } | { check_id: string };
+/** `criterion` narrows either key to labels filed on that one intent criterion; a label with another or no criterion is not counted (#3094, #3095). */
+export type LabelQuery = { caller: string; question: string; criterion?: string } | {
+  check_id: string;
+  calibration?: { run: string; chain: string };
+  criterion?: string;
+};
+
+/** The shape of an intent criterion key: `<skill>/<intent>#<16 hex of the bullet text>`. */
+export const CRITERION_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9a-f]{16}$/;
+/** The profile note naming the criterion key of one asked Glance check: `criterion:<check id>=<key>`. */
+export const CRITERION_NOTE = "criterion:";
+
+/**
+ * The per-criterion label key of one intent bullet (#3094, #3095): the skill, the intent and a hash of the bullet's text with
+ * case and runs of whitespace folded. It moves with the bullet, never with its position, and a reworded bullet is a new key.
+ */
+export function intentCriterionKey(skill: string, intent: string, bullet: string): string {
+  const text = bullet.replace(/\s+/g, " ").trim().toLowerCase();
+  const key = `${skill}/${intent}#${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+  invariant(CRITERION_RE.test(key), `intent criterion key ${key} must name skill/intent#hash`);
+  return key;
+}
 
 export function labelStorePath(): string {
   if (process.env.LIFEOS_LABEL_STORE) return process.env.LIFEOS_LABEL_STORE;
@@ -99,9 +129,15 @@ export function addLabel(input: LabelInput, opts: { path?: string } = {}): Label
   if (input.id !== undefined) invariant(str(input.id), "a supplied label id must be a non-empty string");
   if (input.from_label !== undefined) invariant(str(input.from_label) && input.kind === "check" && (input.verdict === "right" || input.verdict === "wrong"), "from_label is set only on a derived right/wrong check label");
   if (input.engine !== undefined) invariant(str(input.engine) && input.kind === "check" && !!(input.caller && input.question), "engine is set only on a check label naming caller+question, as a non-empty id");
-  const engine = input.engine ?? (input.kind === "check" && input.caller && input.question ? stampedEngine(input.receipt_id) : undefined);
+  if (input.calibration_run !== undefined || input.calibration_chain !== undefined) {
+    invariant(str(input.calibration_run) && str(input.calibration_chain) && input.kind === "check" &&
+      (input.verdict === "right" || input.verdict === "wrong"),
+    "a calibration observation binds its run and chain to a right/wrong check verdict");
+  }
+  if (input.probability !== undefined) invariant(input.kind === "check" && Number.isFinite(input.probability) && input.probability >= 0 && input.probability <= 1, "probability is set only on a check label, as a number in [0, 1]");
+  if (input.criterion !== undefined) invariant(input.kind === "check" && CRITERION_RE.test(input.criterion), "criterion is set only on a check label, as an intentCriterionKey");
+  const engine = input.engine ?? (input.kind === "check" && input.caller && input.question ? stampedEngine(input.receipt_id, input.caller) : undefined);
   const path = opts.path ?? labelStorePath();
-  if (input.id) { const existing = readLabels({ path }).find((l) => l.id === input.id); if (existing) return existing; }
   const label: Label = {
     v: 1, id: input.id ?? randomUUID(), ts, source: input.source, kind: input.kind,
     ...(input.receipt_id ? { receipt_id: input.receipt_id } : {}),
@@ -113,28 +149,47 @@ export function addLabel(input: LabelInput, opts: { path?: string } = {}): Label
     ...(input.truth === "pass" || input.truth === "fail" ? { truth: input.truth } : {}),
     ...(input.from_label ? { from_label: input.from_label } : {}),
     ...(engine ? { engine } : {}),
+    ...(input.calibration_run ? { calibration_run: input.calibration_run, calibration_chain: input.calibration_chain } : {}),
+    ...(input.probability !== undefined ? { probability: input.probability } : {}),
+    ...(input.criterion ? { criterion: input.criterion } : {}),
     ...(input.note?.trim() ? { note: input.note.trim() } : {}),
     by: input.by,
   };
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, JSON.stringify(label) + "\n", { mode: 0o600 });
-  chmodSync(path, 0o600);
-  if (labelMirrorsToRecord(opts.path)) recordLabelOnStatvs(label);
+  const existing = appendStoreRow(path, label, input.id);
+  if (existing) return existing;
+  if (labelMirrorsToRecord(opts.path)) recordLabelOnReplay(label);
   return label;
 }
 
-// ── STATVS dual-write (STATVS ISA F16, step 1) ──────────────────────────────────────────────────────────────────────────
-// Every label addLabel appends is also one row on the record's `label` stream (LIFEOS/STATVS/lib/quality.ts recordLabel):
+function appendStoreRow(path: string, row: Label | SeedRecord, id?: string): Label | undefined {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const locked = withKernelLock(path + ".lock", () => {
+    const fd = openPrivateAppend(path, { root: dir, read: id !== undefined });
+    try {
+      if (id !== undefined) {
+        const existing = parseLabelRows(readFileSync(fd, "utf8")).labels.find((l) => l.id === id);
+        if (existing) return existing;
+      }
+      writeFileSync(fd, JSON.stringify(row) + "\n");
+    } finally { closeSync(fd); }
+  });
+  if (!locked.ok) throw new Error(locked.message);
+  return locked.value;
+}
+
+// ── Replay dual-write (Replay ISA F16, step 1) ──────────────────────────────────────────────────────────────────────────
+// Every label addLabel appends is also one row on the record's `label` stream (LIFEOS/REPLAY/lib/quality.ts recordLabel):
 // ids, keys and the verdict, never the note. labels.jsonl keeps writing exactly as before and stays the store earnedStatus
 // reads. The record module loads on first use, so a reader of labels never pays for it, and a record that refuses,
 // spools or throws is logged and never fails addLabel. A label returned for an id already in the store writes nothing.
 
-type QualityModule = typeof import("../../STATVS/lib/quality.ts");
+type QualityModule = typeof import("../../REPLAY/lib/quality.ts");
 let quality: QualityModule | null | undefined;
 function qualityModule(): QualityModule | null {
   if (quality === undefined) {
-    try { quality = require("../../STATVS/lib/quality.ts") as QualityModule; }
-    catch (e) { quality = null; console.error(`[LabelStore] STATVS quality writer unavailable: ${e instanceof Error ? e.message : String(e)}`); }
+    try { quality = require("../../REPLAY/lib/quality.ts") as QualityModule; }
+    catch (e) { quality = null; console.error(`[LabelStore] Replay quality writer unavailable: ${e instanceof Error ? e.message : String(e)}`); }
   }
   return quality;
 }
@@ -152,7 +207,7 @@ const ID_SHAPE = /^[^\s\u0000-\u001f]{1,160}$/;
 const idOr = (v: string | undefined): string | undefined => (v && ID_SHAPE.test(v) ? v : undefined);
 
 /** One label as a `label` row. Fields the record would refuse (a receipt id that is not a sha256 key, a key with spaces) are left out. Never throws. */
-export function recordLabelOnStatvs(l: Label): void {
+export function recordLabelOnReplay(l: Label): void {
   try {
     const q = qualityModule();
     if (!q) return;
@@ -165,17 +220,20 @@ export function recordLabelOnStatvs(l: Label): void {
     for (const [k, v] of Object.entries(opt)) if (v) row[k] = v;
     q.recordLabel(row as Parameters<QualityModule["recordLabel"]>[0]);
   } catch (e) {
-    console.error(`[LabelStore] STATVS label row not written: ${e instanceof Error ? e.message : String(e)}`);
+    console.error(`[LabelStore] Replay label row not written: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
 /**
  * The engine a new caller+question check label judged when its writer names none. Named receipt: the receipt's glance evaluator,
- * else "unknown" (missing, unreadable or unstamped provenance stays unknown). No receipt: the live engine, since the verdict is on
- * the answer it gives now.
+ * else "unknown" (missing, unreadable or unstamped provenance stays unknown). No receipt: the engine that answers that caller now
+ * (its registry judge_model, else the default engine), since the verdict is on the answer it gives now (ISC-471).
  */
-function stampedEngine(receiptId: string | undefined): string {
-  if (!receiptId) return liveEngineId();
+function stampedEngine(receiptId: string | undefined, caller?: string): string {
+  if (!receiptId) {
+    if (!caller) return liveEngineId();
+    try { return callerEngineId(readRegistry().callers[caller]); } catch { return liveEngineId(); }
+  }
   return receiptGlanceEngine(receiptId) ?? UNKNOWN_ENGINE;
 }
 
@@ -201,9 +259,13 @@ export function labelEngine(l: Pick<Label, "engine"> & { model?: unknown }): str
 export function scanLabels(opts: { path?: string } = {}): { labels: Label[]; corrupt: number[] } {
   const path = opts.path ?? labelStorePath();
   if (!existsSync(path)) return { labels: [], corrupt: [] };
+  return parseLabelRows(readFileSync(path, "utf8"));
+}
+
+function parseLabelRows(text: string): { labels: Label[]; corrupt: number[] } {
   const labels: Label[] = [];
   const corrupt: number[] = [];
-  readFileSync(path, "utf8").split("\n").forEach((line, i) => {
+  text.split("\n").forEach((line, i) => {
     if (!line.trim()) return;
     try {
       const l = JSON.parse(line) as Label;
@@ -221,8 +283,14 @@ export function readLabels(opts: { path?: string } = {}): Label[] {
 }
 
 export function labelsFor(q: LabelQuery, opts: { path?: string; source?: LabelSource } = {}): Label[] {
-  return readLabels(opts).filter((l) =>
-    ("check_id" in q ? l.check_id === q.check_id : l.caller === q.caller && l.question === q.question) && (!opts.source || l.source === opts.source));
+  return readLabels(opts).filter((l) => matchesQuery(l, q) && (!opts.source || l.source === opts.source));
+}
+
+function matchesQuery(label: Label, q: LabelQuery): boolean {
+  if (q.criterion !== undefined && label.criterion !== q.criterion) return false;
+  if (!("check_id" in q)) return label.caller === q.caller && label.question === q.question;
+  return label.check_id === q.check_id && (!q.calibration ||
+    (label.calibration_run === q.calibration.run && label.calibration_chain === q.calibration.chain));
 }
 
 export type EarnedStatus = {
@@ -245,18 +313,25 @@ export function earnedStatus(q: LabelQuery, opts: { path?: string; callersPath?:
   // A torn or corrupted line may be a "wrong" verdict that vanished from the count, which would raise agreement and
   // earn a check it should not. A line cannot be attributed to a question, so any malformed line blocks every earning
   // decision until the store is repaired. The reason names line numbers only, never contents.
-  const { corrupt } = scanLabels({ path: opts.path });
+  const { labels, corrupt } = scanLabels({ path: opts.path });
   if (corrupt.length) {
     const shown = corrupt.slice(0, 5).join(", ") + (corrupt.length > 5 ? `, +${corrupt.length - 5} more` : "");
     return { earned: false, n: 0, agreement: null, min_labels: DEFAULT_MIN_LABELS, bar: DEFAULT_AGREEMENT_BAR, reason: `the label store has malformed line(s) at ${shown}; nothing earns until it is repaired` };
   }
-  const all = labelsFor(q, { path: opts.path, source: "principal" }).filter((l) => l.verdict === "right" || l.verdict === "wrong");
+  const seen = new Set<string>();
+  const all = labels.filter((label) => {
+    if (seen.has(label.id)) return false;
+    seen.add(label.id);
+    return label.source === "principal" && (label.verdict === "right" || label.verdict === "wrong") && matchesQuery(label, q);
+  });
   // Floors come from the leaf read (Registry.ts), never Assay.ts loadRegistry: that would import the runtime back into
   // the label store, and validateCallers already passes the registry it is validating.
   const { callers, defaults } = opts.registry ?? readRegistry(opts.callersPath);
   // A registered judgment-layer caller earns only on labels that judged the engine answering now (ISC-59). Other keys (a
   // deterministic check_id, an unregistered model-judge key such as proof-judge) are not engine answers and are not filtered.
-  const engine = "caller" in q && Object.hasOwn(callers, q.caller) ? opts.engine ?? liveEngineId() : null;
+  // The engine a caller's labels must have judged is the one that answers it: its judge_model when the registry names one
+  // (an extract caller names the extraction model), else the default engine (ISC-471).
+  const engine = "caller" in q && Object.hasOwn(callers, q.caller) ? opts.engine ?? callerEngineId(callers[q.caller]) : null;
   const principal = engine ? all.filter((l) => { const e = labelEngine(l); return e !== UNKNOWN_ENGINE && e === engine; }) : all;
   const engineInfo = engine ? { engine, other_engine: all.length - principal.length } : {};
   const n = principal.length;
@@ -304,7 +379,7 @@ export const PROOF_GLANCE_QUESTION = "intent";
 
 export type CheckCall = "pass" | "fail";
 /** One check's own call in one boundary run. Glance-tier calls carry the caller and question earnedStatus is asked with. */
-export type RecordedCheck = { check: string; call: CheckCall; tier: ProofTier | null; caller?: string; question?: string };
+export type RecordedCheck = { check: string; call: CheckCall; tier: ProofTier | null; caller?: string; question?: string; probability?: number; criterion?: string };
 /** One boundary run of one artifact's bytes, as the join reads it. `engine` is the receipt's `evaluators.glance`: the engine its glance-tier calls came from. */
 export type RecordedRun = { receipt_id: string; sha256: string; ran_at: string; run_id: string | null; checks: RecordedCheck[]; engine?: string | null };
 
@@ -323,6 +398,9 @@ export function recordedChecks(receipt: Pick<ProofReceipt, "profile" | "findings
   // Glance checks the run asked (Proof's `glance:<id>` notes): they ran even when no bare id names them, and a pass among them is a Glance call.
   const glanceAsked = new Set(profile.filter((p) => p.startsWith(GLANCE_NOTE)).map((p) => p.slice(GLANCE_NOTE.length)).filter((id) => BARE_CHECK_ID.test(id)));
   const ran = new Set([...profile.filter((p) => BARE_CHECK_ID.test(p)), ...glanceAsked]);
+  // The criterion key each asked intent check was filed under (Proof's `criterion:<id>=<key>` notes, #3094).
+  const criteria = new Map(profile.filter((p) => p.startsWith(CRITERION_NOTE)).map((p) => p.slice(CRITERION_NOTE.length).split("=")).filter((kv) => kv.length === 2 && CRITERION_RE.test(kv[1]!)).map((kv) => [kv[0]!, kv[1]!] as const));
+  const crit = (id: string): { criterion?: string } => (criteria.has(id) ? { criterion: criteria.get(id)! } : {});
   const owner = (id: string): string => (ran.has(id) ? id : [...ran].find((p) => id.startsWith(`${p}:`)) ?? id);
   const byCheck = new Map<string, ProofFinding[]>();
   for (const f of receipt.findings ?? []) {
@@ -334,18 +412,19 @@ export function recordedChecks(receipt: Pick<ProofReceipt, "profile" | "findings
   for (const [check, fs] of byCheck) {
     const decisive = fs.find((f) => f.severity === "fail" || (f.severity === "flag" && f.unsure !== true));
     if (!decisive) continue; // unavailable or unsure only: the check made no call
-    out.push({ check, call: "fail", tier: decisive.tier, ...glanceKey(decisive) });
+    const p = decisive.probability;
+    out.push({ check, call: "fail", tier: decisive.tier, ...glanceKey(decisive), ...(typeof p === "number" && Number.isFinite(p) ? { probability: p } : {}), ...crit(check) });
   }
   for (const check of ran) {
     if (byCheck.has(check)) continue;
-    out.push(glanceAsked.has(check) ? { check, call: "pass", tier: "glance", caller: PROOF_GLANCE_CALLER, question: PROOF_GLANCE_QUESTION } : { check, call: "pass", tier: null });
+    out.push(glanceAsked.has(check) ? { check, call: "pass", tier: "glance", caller: PROOF_GLANCE_CALLER, question: PROOF_GLANCE_QUESTION, ...crit(check) } : { check, call: "pass", tier: null });
   }
   const judge = judgeCall(profile);
   if (judge) out.push(judge);
   return out;
 }
 
-// ── One way of filing labels (STATVS ISA F16 step 1; Assay label keying) ─────────────────────────────────────────────────
+// ── One way of filing labels (Replay ISA F16 step 1; Assay label keying) ─────────────────────────────────────────────────
 //
 // A label is filed under exactly the key its earned reader asks earnedStatus with:
 //   - a registered judgment-layer caller (Glance tier): {caller, question}, which the join writes from the finding, and for
@@ -412,6 +491,7 @@ export function joinPrincipalVerdict(principal: Label, run: RecordedRun): Array<
       id: joinedLabelId(run.sha256, c.check, principal.verdict as "pass" | "fail"), ts: principal.ts, source: "principal", kind: "check",
       check_id: c.check, ...(c.caller && c.question ? { caller: c.caller, question: c.question, engine: str(run.engine) ? run.engine : "unknown" } : {}),
       receipt_id: run.receipt_id, artifact_sha256: run.sha256, verdict, truth, from_label: principal.id,
+      ...(c.probability !== undefined ? { probability: c.probability } : {}), ...(c.criterion ? { criterion: c.criterion } : {}),
       note: `joined: principal ${principal.verdict} x check said ${c.call} in run ${run.run_id ?? run.ran_at}`,
       by: principal.by,
     });
@@ -597,9 +677,7 @@ function appendSeedRecord(input: Omit<SeedRecord, "v" | "type" | "id" | "ts"> & 
   const ts = input.ts ?? new Date().toISOString();
   invariant(Number.isFinite(Date.parse(ts)), "seed record ts must be an ISO timestamp");
   const rec: SeedRecord = { v: 1, type: "seed", id: seedRecordId(input.key, input.claim, input.index, input.entry, input.prev), ts, key: input.key, claim: input.claim, index: input.index, prev: input.prev, shape: input.shape, header: input.header, entry: input.entry };
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, JSON.stringify(rec) + "\n", { mode: 0o600 });
-  chmodSync(path, 0o600);
+  appendStoreRow(path, rec);
   return rec;
 }
 

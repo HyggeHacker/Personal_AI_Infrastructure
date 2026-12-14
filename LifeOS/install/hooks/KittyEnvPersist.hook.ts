@@ -1,12 +1,13 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.17
+ * @version 1.0.4.19
  * KittyEnvPersist.hook.ts - Kitty terminal env persistence + tab reset (SessionStart)
  *
  * PURPOSE:
  * Persists Kitty terminal environment variables (KITTY_LISTEN_ON, KITTY_WINDOW_ID)
  * to disk so hooks running later (without terminal context) can control tabs.
- * Also resets tab title to clean state at session start.
+ * Also resets tab title to clean state at session start, and remembers the session's
+ * model for Replay turn rows, since UserPromptSubmit input carries none (public discussion #3108).
  *
  * TRIGGER: SessionStart
  */
@@ -18,6 +19,8 @@ import { setTabState, readTabState, persistKittySession } from './lib/tab-setter
 import { getDAName } from './lib/identity';
 import { isSubagentContext } from './lib/subagent';
 import { registerSession, harnessFromEnv, findHarnessPid } from '../LIFEOS/TOOLS/LiveSessions';
+import { readSessionIdentity } from './lib/session-identity';
+import { rexBlockId, rexSessionStart } from './lib/rex-status';
 
 const lifeosDir = getLifeosDir();
 
@@ -69,8 +72,17 @@ if (sessionId && source !== 'compact') {
       pid: findHarnessPid(harness, process.ppid),
       startedAt: new Date().toISOString(),
       kitty: kittyListenOn && kittyWindowId ? { listenOn: kittyListenOn, windowId: kittyWindowId } : null,
+      rex: rexBlockId(),
     });
   } catch (err) { console.error(`⚠️ live-sessions register failed: ${err}`); }
+}
+
+// Replay turn rows: only SessionStart input carries the model, so a session's first prompt takes it from here (#3108).
+if (sessionId) {
+  try {
+    const { rememberTurnConditions } = await import('../LIFEOS/REPLAY/lib/turn');
+    rememberTurnConditions(sessionId, { model: (parsed as { model?: unknown } | null)?.model });
+  } catch (err) { console.error(`⚠️ turn model not remembered: ${err}`); }
 }
 
 // Reset tab title to clean state — prevents stale titles bleeding through when a
@@ -93,6 +105,16 @@ try {
   }
 } catch (err) {
   console.error(`⚠️ Failed to reset tab title: ${err}`);
+}
+
+// Rex: a resumed or restored session shows its stored name from the start, not the slug the
+// opener typed or nothing, until its first prompt paints it (rex-sidebar-status ISC-36). No-op
+// outside Rex and for a session with no name yet.
+if (sessionId) {
+  try {
+    const { name } = readSessionIdentity(sessionId);
+    if (name) rexSessionStart(name, source !== 'compact');
+  } catch (err) { console.error(`⚠️ Rex session-start paint failed: ${err}`); }
 }
 
 process.exit(0);

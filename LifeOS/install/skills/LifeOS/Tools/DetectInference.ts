@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * DetectInference — Setup step 5.5. Finds the Claude and Codex logins already on this machine and writes
+ * DetectInference — Setup step 5b. Finds the Claude and Codex logins already on this machine and writes
  * `LIFEOS/USER/CONFIG/inference-vendor.json` (the file LIFEOS/TOOLS/Inference.ts `loadVendorConfig` reads)
  * from what it found. It detects which vendor CLIs are signed in and never reads out or writes a credential
  * (`anthropic` = the signed-in claude CLI, `openai` = the signed-in codex CLI with a ChatGPT login).
@@ -10,9 +10,10 @@
  *   bun DetectInference.ts --apply --force   also replaces a hand-edited file
  *
  * Login evidence is presence only; no credential is read into output:
- *   claude  — CLAUDE_CODE_OAUTH_TOKEN set; or <configRoot>/.credentials.json; or `oauthAccount` in ~/.claude.json
- *             (or $CLAUDE_CONFIG_DIR/.claude.json); or, on macOS, a "Claude Code-credentials" Keychain item
- *             (existence check, `security find-generic-password` without -w).
+ *   claude  — CLAUDE_CODE_OAUTH_TOKEN set; or <configRoot>/.credentials.json; or, on macOS, a
+ *             "Claude Code-credentials" Keychain item (existence check, `security find-generic-password` without -w).
+ *             `oauthAccount` in ~/.claude.json is account metadata the desktop app writes without any CLI login, so it
+ *             is not evidence (public issue #3267).
  *   codex   — ~/.codex/auth.json holding ChatGPT `tokens` (the file Inference.ts requires; an auth.json
  *             without a ChatGPT login does not count, since the openai vendor runs on that login).
  * Test seams: LIFEOS_DETECT_HOME (home dir), LIFEOS_DETECT_CONFIG_ROOT, LIFEOS_DETECT_KEYCHAIN=off.
@@ -45,12 +46,6 @@ export function detectLogins(opts: { home: string; configRoot: string; env: Reco
   let claudeVia: string | null = null;
   if ((env.CLAUDE_CODE_OAUTH_TOKEN ?? "").length > 0) claudeVia = "CLAUDE_CODE_OAUTH_TOKEN";
   else if (readJson(join(configRoot, ".credentials.json"))?.claudeAiOauth) claudeVia = `${configRoot}/.credentials.json`;
-  else {
-    for (const f of [env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : null, join(home, ".claude.json")]) {
-      const acct = f ? readJson(f)?.oauthAccount : undefined;
-      if (acct && typeof acct === "object") { claudeVia = `${f} oauthAccount`; break; }
-    }
-  }
   if (!claudeVia && opts.keychain && process.platform === "darwin") {
     const r = Bun.spawnSync(["security", "find-generic-password", "-s", "Claude Code-credentials"], { stdout: "ignore", stderr: "ignore", timeout: 10_000 });
     if (r.exitCode === 0) claudeVia = "macOS Keychain (Claude Code-credentials)";

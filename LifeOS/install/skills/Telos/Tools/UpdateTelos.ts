@@ -10,6 +10,11 @@
  * Usage:
  *   update-telos <file> "<content>" "<change-description>" [--section "<heading>"]
  *   update-telos TELOS.md --region current|ideal --body-file <file> ["<change-description>"]
+ *   update-telos <file> "<new text>" "<change-description>" --replace "<existing text>" [--section "<heading>"]
+ *
+ * --replace swaps exactly one existing match (inside --section when given) for
+ * the new text, with the same backup and updates.md line as an add; zero or
+ * several matches write nothing (public issue #2855, @Patrickraveaux).
  *
  * Example:
  *   update-telos BOOKS.md "- Project Hail Mary by Andy Weir" "Added new favorite book"
@@ -59,6 +64,8 @@ import { homedir } from "node:os";
 import { invariant, InvariantViolation } from '../../../LIFEOS/TOOLS/Invariant';
 import { TelosLockTimeout, withTelosLock, type TelosLockHandle, type TelosLockOptions } from '../../../LIFEOS/TOOLS/TelosLock';
 import { exciseRegions, parseRegions, planRegionWrite, REGION_WHICH, RegionError, type RegionWhich } from '../../../LIFEOS/TOOLS/TelosRegions';
+import { LEGACY_FILE_TO_SECTION } from '../../../LIFEOS/TOOLS/GenerateTelosSummary';
+import { applyLinks, freezeText, isAnnotationLine, KINDS, PARAGRAPH_KINDS, parseTelos, stripAnnotations, type Kind } from '../../../LIFEOS/TOOLS/TelosLinks';
 
 // Same resolution as DashboardTemplate/lib/telos-data.ts: the config root honors
 // CLAUDE_CONFIG_DIR (isolated installs), LIFEOS_USER_DIR relocates the user tree,
@@ -84,6 +91,60 @@ const VALID_FILES = [
   'PREDICTIONS.md', 'PROBLEMS.md', 'PROJECTS.md', 'STRATEGIES.md',
   'TELOS.md', 'TRAUMAS.md', 'WISDOM.md', 'WRONG.md'
 ];
+
+export interface RoutedTarget {
+  filename: string;
+  section?: string;
+  /** Heading title to create when the routed section is missing (the append-a-section path). */
+  createSection?: string;
+  /** The split name the caller asked for, when it was routed into TELOS.md. */
+  aliasOf?: string;
+}
+
+/**
+ * The unified TELOS.md is the single source of truth; the split names in VALID_FILES
+ * (GOALS.md, BELIEFS.md, WRONG.md ...) are aliases for its H2 sections. A write to a
+ * split name whose file does not exist, on an install whose TELOS.md does, goes to
+ * that section of TELOS.md, so the writer never re-splits a consolidated TELOS tree.
+ * A split file that still exists keeps today's behaviour until the 8.28.0-telos-consolidate
+ * migration folds it. Names with no mapped section (BOOKS.md, MOVIES.md, LESSONS.md) are
+ * unchanged.
+ * public issue #2291
+ */
+export function routeSplitFile(telosDir: string, filename: string, section?: string): RoutedTarget {
+  const key = LEGACY_FILE_TO_SECTION[filename];
+  if (!key) return { filename, section };
+  if (existsSync(join(telosDir, filename))) return { filename, section };
+  if (!existsSync(join(telosDir, 'TELOS.md'))) return { filename, section };
+  return {
+    filename: 'TELOS.md',
+    section: key,
+    createSection: key.charAt(0).toUpperCase() + key.slice(1),
+    aliasOf: filename,
+  };
+}
+
+/**
+ * Append a new `## <title>` section with `content` at the end of the document, above a
+ * trailing `---` divider (plus italic footer) when the file ends with one. A divider that
+ * sits inside an AUTOMATED region never counts as the footer.
+ */
+export function appendSection(fileContent: string, title: string, content: string): string {
+  const heading = `## ${title}`;
+  const regions = parseRegions(fileContent).regions;
+  const lineOf = (idx: number) => fileContent.slice(0, idx).split('\n').length - 1;
+  let footerIdx = fileContent.lastIndexOf('\n---\n');
+  if (footerIdx === -1 && /\n---[ \t]*$/.test(fileContent)) footerIdx = fileContent.lastIndexOf('\n---');
+  const footer = footerIdx === -1 ? '' : fileContent.slice(footerIdx);
+  const footerLine = footerIdx === -1 ? -1 : lineOf(footerIdx + 1);
+  const footerInRegion = regions.some((r) => footerLine >= r.beginLine && footerLine <= r.endLine);
+  const isFooter = footerIdx !== -1 && !footerInRegion && /^\n---[ \t]*\n?(\s*\*[\s\S]*\*\s*)?$/.test(footer);
+  if (isFooter) {
+    const body = fileContent.slice(0, footerIdx).trimEnd();
+    return `${body}\n\n${heading}\n\n${content}\n${footer.startsWith('\n') ? footer : '\n' + footer}`;
+  }
+  return `${fileContent.trimEnd()}\n\n${heading}\n\n${content}\n`;
+}
 
 function getLocalTimestamp(now: Date = new Date()): string {
   const principal = getPrincipal();
@@ -124,6 +185,28 @@ function getLocalDateForLog(now: Date = new Date()): string {
  * closed rather than silently appending to the wrong place.
  */
 export function insertIntoSection(fileContent: string, section: string, content: string): string | null {
+  const bounds = sectionBounds(fileContent, section);
+  if (bounds === null) return null;
+  const { lines, startIdx, endIdx } = bounds;
+
+  // Back up over trailing blank lines so the insert sits flush with the last
+  // content line, then re-open one blank line of separation.
+  let insertAt = endIdx;
+  while (insertAt > startIdx + 1 && lines[insertAt - 1].trim() === '') insertAt--;
+
+  const needsTrailingBlank = lines[insertAt] !== undefined && lines[insertAt].trim() !== '';
+  const block = ['', ...content.split('\n'), ...(needsTrailingBlank ? [''] : [])];
+  lines.splice(insertAt, 0, ...block);
+  return lines.join('\n');
+}
+
+/**
+ * The line span of the section `insertIntoSection` would write into: the
+ * heading line, and the index of the first line after the section (next
+ * heading of the same or higher level, a `---` divider, or an AUTOMATED
+ * region's BEGIN marker). Headings inside a region never match.
+ */
+function sectionBounds(fileContent: string, section: string): { lines: string[]; startIdx: number; endIdx: number } | null {
   const lines = fileContent.split('\n');
   const wanted = section.replace(/^#+\s*/, '').trim().toLowerCase();
   // Lines inside a machine-owned AUTOMATED region: never a --section match, and
@@ -152,25 +235,52 @@ export function insertIntoSection(fileContent: string, section: string, content:
     if (m && m[1].length <= level) { endIdx = i; break; }
     if (lines[i].trim() === '---') { endIdx = i; break; }
   }
+  return { lines, startIdx, endIdx };
+}
 
-  // Back up over trailing blank lines so the insert sits flush with the last
-  // content line, then re-open one blank line of separation.
-  let insertAt = endIdx;
-  while (insertAt > startIdx + 1 && lines[insertAt - 1].trim() === '') insertAt--;
+export type ReplaceResult =
+  | { kind: 'replaced'; next: string }
+  | { kind: 'section-missing' }
+  | { kind: 'not-found' }
+  | { kind: 'ambiguous'; count: number };
 
-  const needsTrailingBlank = lines[insertAt] !== undefined && lines[insertAt].trim() !== '';
-  const block = ['', ...content.split('\n'), ...(needsTrailingBlank ? [''] : [])];
-  lines.splice(insertAt, 0, ...block);
-  return lines.join('\n');
+/**
+ * Replace the one occurrence of `oldText` with `newText`, inside the body of
+ * `section` when given (the heading line itself is not searched), else
+ * anywhere in the file. Text inside a machine-owned AUTOMATED region is never
+ * matched: `--region` owns those bytes. Zero matches or more than one match
+ * replace nothing, so a correction never lands on the wrong line.
+ * public issue #2855, @Patrickraveaux
+ */
+export function replaceInText(fileContent: string, oldText: string, newText: string, section?: string): ReplaceResult {
+  if (oldText === '') return { kind: 'not-found' };
+  const lineStart = (lines: string[], idx: number) => lines.slice(0, idx).reduce((n, l) => n + l.length + 1, 0);
+  let from = 0;
+  let to = fileContent.length;
+  if (section) {
+    const b = sectionBounds(fileContent, section);
+    if (b === null) return { kind: 'section-missing' };
+    from = lineStart(b.lines, b.startIdx + 1);
+    to = Math.min(fileContent.length, lineStart(b.lines, b.endIdx));
+  }
+  const allLines = fileContent.split('\n');
+  const regionSpans = parseRegions(fileContent).regions.map((r) => [lineStart(allLines, r.beginLine), lineStart(allLines, r.endLine + 1)] as const);
+  const hits: number[] = [];
+  for (let i = fileContent.indexOf(oldText, from); i !== -1 && i + oldText.length <= to; i = fileContent.indexOf(oldText, i + 1)) {
+    if (!regionSpans.some(([s, e]) => i < e && i + oldText.length > s)) hits.push(i);
+  }
+  if (hits.length === 0) return { kind: 'not-found' };
+  if (hits.length > 1) return { kind: 'ambiguous', count: hits.length };
+  const at = hits[0];
+  return { kind: 'replaced', next: fileContent.slice(0, at) + newText + fileContent.slice(at + oldText.length) };
 }
 
 /**
  * Copy `sourceFile` into `backupsDir` as `<prefix><stamp>.md` and prune that
  * prefix to the `keep` newest. Prefixes never overlap: hand edits use
  * `TELOS-`, region writes use `TELOS.region-`, so neither prune can remove
- * the other's backups. Git is the durable history; these only cover the gap
- * before the next repo sync (without a prune, stale backups pile up without
- * bound; seen 2026-07-12). Returns the backup's file name.
+ * the other's backups. Git keeps durable history. Pruning bounds the local backups
+ * between syncs. Returns the backup's file name.
  */
 export function takeBackup(backupsDir: string, sourceFile: string, prefix: string, stamp: string, keep = 3): string {
   invariant(prefix.length > 0 && !prefix.includes('/'), `backup prefix must be a bare file-name prefix, got "${prefix}"`);
@@ -330,6 +440,113 @@ function writeRegionLocked(opts: RegionWriteOptions, file: string, lock: TelosLo
   return { written: true, hash: plan.hash, backup };
 }
 
+// ── ids and links (LIFEOS/DOCUMENTATION/Telos/TelosLinks.md) ──────────────────
+
+const LINKS_BACKUP_PREFIX = 'TELOS.links-';
+const LINK_FLAGS = ['--freeze-ids', '--links', '--links-file'];
+
+/** Which TELOS kind a --section heading names ("GOALS", "Goals (GN)", "Projects"), or null for a section with no items. */
+function kindOfSection(section?: string): Kind | null {
+  if (!section) return null;
+  const key = section.replace(/\s*\(.*\)\s*$/, '').trim().toLowerCase().replace(/ies$/, 'y').replace(/s$/, '');
+  return PARAGRAPH_KINDS.find((k) => KINDS[k].section === key) ?? null;
+}
+
+export interface LinksWriteResult { written: boolean; errors: string[]; detail: string; backup?: string; changelog?: RegionChangelog }
+
+/**
+ * Write item ids or links into TELOS.md: only annotation lines change, under the shared lock, with a backup and a
+ * changelog line. `transform` returns the next text, or errors and nothing is written. A link is the principal's
+ * statement about their life, so a headless caller (a scheduled or self-started job) is refused.
+ */
+export function writeLinks(opts: { telosDir: string; description: string; transform: (raw: string) => { next: string; errors: string[]; detail: string }; lock?: TelosLockOptions; now?: Date; channel?: string }): LinksWriteResult {
+  if ((opts.channel ?? process.env.LIFEOS_NOTIFICATION_CHANNEL) === 'headless') {
+    return { written: false, errors: ['ids and links change only when the principal asks; a scheduled job may report, never write them'], detail: '' };
+  }
+  const file = join(opts.telosDir, 'TELOS.md');
+  if (!existsSync(file)) return { written: false, errors: [`TELOS.md not found in ${opts.telosDir}`], detail: '' };
+  const now = opts.now ?? new Date();
+  const result = withTelosLock(file, (lock): LinksWriteResult => {
+    const raw = readFileSync(file, 'utf-8');
+    const plan = opts.transform(raw);
+    if (plan.errors.length) return { written: false, errors: plan.errors, detail: plan.detail };
+    if (plan.next === raw) return { written: false, errors: [], detail: plan.detail };
+    invariant(stripAnnotations(plan.next) === stripAnnotations(raw), 'an id or link write would change bytes outside annotation lines');
+    const markers = (s: string) => JSON.stringify(s.match(/<!--\s*updated:[^>]*-->/g) ?? []);
+    invariant(markers(plan.next) === markers(raw), 'an id or link write would change a TelosFreshness updated marker');
+    const backup = takeBackup(join(opts.telosDir, 'Backups'), file, LINKS_BACKUP_PREFIX, `${getLocalTimestamp(now)}-${String(now.getMilliseconds()).padStart(3, '0')}`);
+    if (readFileSync(file, 'utf-8') !== raw) return { written: false, errors: ['TELOS.md changed on disk during the write; nothing written, retry'], detail: plan.detail };
+    const tmp = join(dirname(file), `.${basename(file)}.links-${process.pid}-${now.getTime()}.tmp`);
+    writeFileSync(tmp, plan.next, { encoding: 'utf-8', flag: 'wx' });
+    invariant(lock.held(), 'TELOS.md lock was lost before the id or link write could replace the file');
+    renameSync(tmp, file);
+    return { written: true, errors: [], detail: plan.detail, backup };
+  }, opts.lock);
+  if (!result.written) return result;
+  const line = `\n- ${getLocalDateForLog(now)} · TELOS.md ${opts.description.replace(/\s+/g, ' ').trim()} (${result.detail}); backup \`Backups/${result.backup}\`\n`;
+  return { ...result, changelog: logLandedWrite(opts.telosDir, line, opts.lock) };
+}
+
+/**
+ * `update-telos TELOS.md --freeze-ids ["<description>"]`            write an id under every item that has none
+ * `update-telos TELOS.md --links <ID> "<link text>" ["<description>"]`  set one item's links ("solves: P7; helps: M0", "none", "" clears)
+ * `update-telos TELOS.md --links-file <json> ["<description>"]`      set many at once from {"G0": "solves: P7", …}
+ * Exit 0 written or unchanged, 1 refused (the errors say why), 2 landed but the changelog line did not.
+ */
+export function linksCli(argv: string[], env: { telosDir?: string; lock?: TelosLockOptions; channel?: string } = {}): number {
+  const args = [...argv];
+  const flag = (f: string, n: number): string[] | undefined => {
+    const i = args.indexOf(f);
+    if (i === -1) return undefined;
+    return args.splice(i, n + 1).slice(1);
+  };
+  const modes = LINK_FLAGS.filter((f) => args.includes(f));
+  if (modes.length !== 1 || args.filter((a) => a === modes[0]).length !== 1) { console.error(`❌ give exactly one of ${LINK_FLAGS.join(', ')}, once`); return 1; }
+  const freeze = flag('--freeze-ids', 0);
+  const one = flag('--links', 2);
+  const many = flag('--links-file', 1);
+  const [filename, description] = args;
+  if (filename !== 'TELOS.md') { console.error('❌ ids and links live in TELOS.md'); return 1; }
+  let transform: (raw: string) => { next: string; errors: string[]; detail: string };
+  let what: string;
+  if (freeze) {
+    what = 'item ids written';
+    transform = (raw) => {
+      const f = freezeText(raw);
+      const skipped = f.skipped.length ? `; left alone, fix by hand: ${f.skipped.join(' ')}` : '';
+      return { next: f.next, errors: [], detail: (f.written.length ? f.written.join(' ') : 'every item already had one') + skipped };
+    };
+  } else {
+    let byId: Record<string, string>;
+    if (one) {
+      if (one.length < 2 || one[1] === undefined) { console.error('❌ --links needs an id and the link text'); return 1; }
+      byId = { [one[0]]: one[1] };
+    } else {
+      if (!many?.[0] || !existsSync(many[0])) { console.error('❌ --links-file needs an existing JSON file'); return 1; }
+      try { byId = JSON.parse(readFileSync(many[0], 'utf-8')); } catch (e) { console.error(`❌ cannot read ${many[0]}: ${(e as Error).message}`); return 1; }
+      if (!byId || typeof byId !== 'object' || Array.isArray(byId) || Object.values(byId).some((v) => typeof v !== 'string')) {
+        console.error('❌ --links-file must hold one object of id to link text, like {"G0": "solves: P7"}'); return 1;
+      }
+    }
+    what = 'links set';
+    transform = (raw) => { const r = applyLinks(raw, byId); return { ...r, detail: Object.keys(byId).join(' ') }; };
+  }
+  try {
+    const r = writeLinks({ telosDir: env.telosDir ?? TELOS_DIR, description: description ?? what, transform, lock: env.lock, channel: env.channel });
+    if (r.errors.length) { for (const e of r.errors) console.error(`❌ ${e}`); console.error('   Nothing written.'); return 1; }
+    console.log(r.written ? `✅ TELOS.md ${what}: ${r.detail} (backup Backups/${r.backup})` : `✅ TELOS.md unchanged: ${r.detail || 'nothing to write'}`);
+    if (r.changelog && !r.changelog.logged) {
+      console.error(`❌ The write above landed, but its updates.md line was NOT written: ${r.changelog.error}`);
+      return EXIT_CHANGELOG_NOT_LOGGED;
+    }
+    return 0;
+  } catch (error) {
+    if (!(error instanceof TelosLockTimeout)) throw error;
+    console.error(`❌ ${error.message}`);
+    return 1;
+  }
+}
+
 /** Exit code when the region write landed but its updates.md line did not. */
 export const EXIT_CHANGELOG_NOT_LOGGED = 2;
 
@@ -395,6 +612,9 @@ async function main() {
   if (args.includes('--region')) {
     process.exit(regionCli(args));
   }
+  if (LINK_FLAGS.some((f) => args.includes(f))) {
+    process.exit(linksCli(args));
+  }
 
   const sectionFlag = args.indexOf('--section');
   let section: string | undefined;
@@ -407,36 +627,84 @@ async function main() {
     args.splice(sectionFlag, 2);
   }
 
+  // --replace "<old text>": <content> replaces that one existing match instead of being added (public issue #2855, @Patrickraveaux).
+  const replaceFlag = args.indexOf('--replace');
+  let oldText: string | undefined;
+  if (replaceFlag !== -1) {
+    oldText = args[replaceFlag + 1];
+    if (!oldText) {
+      console.error('❌ --replace requires the exact existing text to replace');
+      process.exit(1);
+    }
+    args.splice(replaceFlag, 2);
+  }
+
   if (args.length < 3) {
-    console.error('❌ Usage: update-telos <file> "<content>" "<change-description>" [--section "<heading>"]');
+    console.error('❌ Usage: update-telos <file> "<content>" "<change-description>" [--section "<heading>"] [--replace "<existing text>"]');
     console.error('\nExample: update-telos BOOKS.md "- New Book Title" "Added favorite book"');
     console.error('\nValid files:', VALID_FILES.join(', '));
     process.exit(1);
   }
 
-  const [filename, content, changeDescription] = args;
+  const [requestedFilename, content, requestedDescription] = args;
 
   // Validate filename
-  if (!VALID_FILES.includes(filename)) {
-    console.error(`❌ Invalid file: ${filename}`);
+  if (!VALID_FILES.includes(requestedFilename)) {
+    console.error(`❌ Invalid file: ${requestedFilename}`);
     console.error(`Valid files: ${VALID_FILES.join(', ')}`);
     process.exit(1);
   }
+
+  // Split names are aliases for TELOS.md sections (public issue #2291).
+  const routed = routeSplitFile(TELOS_DIR, requestedFilename, section);
+  const filename = routed.filename;
+  const createSection = routed.createSection;
+  const changeDescription = routed.aliasOf ? `${requestedDescription} (via ${routed.aliasOf} alias)` : requestedDescription;
+  if (routed.aliasOf) {
+    if (section) console.error(`ℹ️  ${routed.aliasOf} is a TELOS.md section; ignoring --section "${section}"`);
+    console.log(`ℹ️  ${routed.aliasOf} has no split file here; writing to TELOS.md section "${routed.section}"`);
+  }
+  section = routed.section;
 
   const targetFile = join(TELOS_DIR, filename);
   const timestamp = getLocalTimestamp();
   // Default name; addEntry reports the real one (same-second writes get a suffix).
   let backupFilename = filename.replace('.md', `-${timestamp}.md`);
 
+  if (oldText !== undefined) {
+    let kind: ReturnType<typeof replaceEntry>;
+    try {
+      kind = replaceEntry({ telosDir: TELOS_DIR, filename, oldText, newText: content, section, timestamp, onBackup: (name) => { backupFilename = name; } });
+    } catch (error) {
+      console.error(`❌ ${error instanceof TelosLockTimeout ? error.message : `Failed to update file: ${error}`}`);
+      process.exit(1);
+    }
+    const scope = section ? `section "${section}" of ${filename}` : filename;
+    if (kind === 'target-missing') { console.error(`❌ ${filename} does not exist. Nothing written.`); process.exit(1); }
+    if (kind === 'section-missing') { console.error(`❌ Section not found in ${filename}: "${section}". Nothing written.`); process.exit(1); }
+    if (kind === 'refused') { console.error('❌ A scheduled job may not rewrite an id or link line. Nothing written.'); process.exit(1); }
+    if (kind === 'not-found') { console.error(`❌ The text to replace was not found in ${scope} (outside AUTOMATED regions). Nothing written.`); process.exit(1); }
+    if (kind === 'ambiguous') { console.error(`❌ The text to replace matches more than once in ${scope}; give a longer, unique passage or --section. Nothing written.`); process.exit(1); }
+    console.log(`✅ Backup created: ${backupFilename}`);
+    console.log(`✅ Replaced in: ${scope}`);
+    logChange(filename, changeDescription, backupFilename, section, 'Content Replacement');
+    return;
+  }
+
   let outcome: EntryAddResult;
   try {
-    outcome = addEntry({ telosDir: TELOS_DIR, filename, content, section, timestamp, onBackup: (name) => { backupFilename = name; } });
+    outcome = addEntry({ telosDir: TELOS_DIR, filename, content, section, createSection, timestamp, onBackup: (name) => { backupFilename = name; } });
   } catch (error) {
     if (error instanceof TelosLockTimeout) {
       console.error(`❌ ${error.message}`);
       process.exit(1);
     }
     console.error(`❌ Failed to update file: ${error}`);
+    process.exit(1);
+  }
+  if (outcome.kind === 'target-missing') {
+    console.error(`❌ ${filename} does not exist and there is no TELOS.md to route it to. Nothing written.`);
+    console.error('   Run the TELOS setup (skills/Telos/Setup.md) to scaffold TELOS.md first.');
     process.exit(1);
   }
   if (outcome.created) console.log(`✅ Created starter file: ${filename}`);
@@ -456,6 +724,8 @@ export interface EntryAddOptions {
   content: string;
   /** Insert inside this H2 section instead of at the end. */
   section?: string;
+  /** When `section` is missing, append a new `## <createSection>` section instead of failing. */
+  createSection?: string;
   /** Backup stamp. */
   timestamp: string;
   lock?: TelosLockOptions;
@@ -464,7 +734,7 @@ export interface EntryAddOptions {
 }
 
 export interface EntryAddResult {
-  kind: 'written' | 'section-missing';
+  kind: 'written' | 'section-missing' | 'target-missing';
   /** True when the file did not exist and a starter was created. */
   created: boolean;
 }
@@ -478,6 +748,10 @@ export interface EntryAddResult {
 export function addEntry(opts: EntryAddOptions): EntryAddResult {
   const targetFile = join(opts.telosDir, opts.filename);
   mkdirSync(opts.telosDir, { recursive: true });
+  // A split name (GOALS.md ...) is never auto-created as a starter: that re-splits the
+  // unified TELOS.md. The caller routes it to TELOS.md first; reaching here means
+  // there is no TELOS.md to route to either (public issue #2291).
+  if (LEGACY_FILE_TO_SECTION[opts.filename] && !existsSync(targetFile)) return { kind: 'target-missing', created: false };
   return withTelosLock(targetFile, (lock) => {
     // A valid file that isn't scaffolded yet is created as a minimal starter
     // instead of hard-failing — the scaffold ships only a subset of VALID_FILES,
@@ -494,9 +768,17 @@ export function addEntry(opts: EntryAddOptions): EntryAddResult {
     const currentContent = readFileSync(targetFile, 'utf-8');
     let updatedContent: string;
     if (opts.section) {
-      const sectioned = insertIntoSection(currentContent, opts.section, opts.content);
+      let sectioned = insertIntoSection(currentContent, opts.section, opts.content);
+      if (sectioned === null && opts.createSection) sectioned = appendSection(currentContent, opts.createSection, opts.content);
       if (sectioned === null) return { kind: 'section-missing', created };
-      updatedContent = sectioned;
+      // A section whose items carry written ids gives the new item the next one (TelosLinks.md § Permanent ids). Only that
+      // section is touched, a file with no written ids there is left exactly as the entry was passed, and a scheduled job
+      // never writes an id.
+      const kind = opts.filename === 'TELOS.md' ? kindOfSection(opts.section) : null;
+      const g = kind ? parseTelos(sectioned) : null;
+      updatedContent = kind && g && process.env.LIFEOS_NOTIFICATION_CHANNEL !== 'headless' && g.items.some((it) => it.kind === kind && it.explicit)
+        ? freezeText(sectioned, { kinds: [kind] }).next
+        : sectioned;
     } else {
       const footerIdx = currentContent.lastIndexOf('\n---\n');
       const footer = footerIdx === -1 ? '' : currentContent.slice(footerIdx);
@@ -507,22 +789,60 @@ export function addEntry(opts: EntryAddOptions): EntryAddResult {
         updatedContent = currentContent.trimEnd() + '\n' + opts.content + '\n';
       }
     }
-    invariant(updatedContent.includes(opts.content), `entry add to ${opts.filename} carries the new entry`);
+    invariant(stripAnnotations(updatedContent).includes(stripAnnotations(opts.content)), `entry add to ${opts.filename} carries the new entry`);
     invariant(lock.held(), `${opts.filename} lock was lost before the entry write`);
     writeFileSync(targetFile, updatedContent, 'utf-8');
     return { kind: 'written', created };
   }, opts.lock);
 }
 
+export interface EntryReplaceOptions {
+  telosDir: string;
+  filename: string;
+  oldText: string;
+  newText: string;
+  /** Search only inside this section. */
+  section?: string;
+  /** Backup stamp. */
+  timestamp: string;
+  lock?: TelosLockOptions;
+  onBackup?: (backupFilename: string) => void;
+}
+
+/**
+ * Replace one existing line or phrase in a TELOS file (the `--replace` mode),
+ * under the shared TELOS lock, with the same backup as an entry add. Nothing
+ * is written and no backup is taken unless exactly one match is found.
+ * public issue #2855, @Patrickraveaux
+ */
+export function replaceEntry(opts: EntryReplaceOptions): ReplaceResult['kind'] | 'target-missing' | 'refused' {
+  const targetFile = join(opts.telosDir, opts.filename);
+  // Ids and links are the principal's statement; a scheduled job may not rewrite an annotation line through --replace.
+  const touchesAnnotation = (s: string) => s.split('\n').some(isAnnotationLine);
+  if (process.env.LIFEOS_NOTIFICATION_CHANNEL === 'headless' && (touchesAnnotation(opts.oldText) || touchesAnnotation(opts.newText))) return 'refused';
+  if (!existsSync(targetFile)) return 'target-missing';
+  return withTelosLock(targetFile, (lock) => {
+    const currentContent = readFileSync(targetFile, 'utf-8');
+    const r = replaceInText(currentContent, opts.oldText, opts.newText, opts.section);
+    if (r.kind !== 'replaced') return r.kind;
+    invariant(r.next.length === currentContent.length - opts.oldText.length + opts.newText.length, `replace in ${opts.filename} changes only the matched text`);
+    const backupName = takeBackup(join(opts.telosDir, 'Backups'), targetFile, opts.filename.replace('.md', '-'), opts.timestamp);
+    opts.onBackup?.(backupName);
+    invariant(lock.held(), `${opts.filename} lock was lost before the replace write`);
+    writeFileSync(targetFile, r.next, 'utf-8');
+    return 'replaced';
+  }, opts.lock);
+}
+
 // Step 3: Update updates.md with change log
-function logChange(filename: string, changeDescription: string, backupFilename: string, section?: string) {
+function logChange(filename: string, changeDescription: string, backupFilename: string, section?: string, changeType = 'Content Addition') {
   try {
     const logTimestamp = getLocalDateForLog();
     const logEntry = `
 ## ${logTimestamp}
 
 - **File Modified**: ${filename}${section ? ` (section: ${section})` : ''}
-- **Change Type**: Content Addition
+- **Change Type**: ${changeType}
 - **Description**: ${changeDescription}
 - **Backup Location**: \`Backups/${backupFilename}\`
 

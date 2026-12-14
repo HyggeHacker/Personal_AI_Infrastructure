@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.8
+ * @version 1.0.3.10
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -19,7 +19,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, writeFileSync } from "fs";
 import { basename, dirname, join, relative } from "path";
 import { homedir } from "node:os";
 import {
@@ -29,6 +29,7 @@ import {
   type ContextFile,
 } from "./TelosFreshness";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { readTextLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -40,8 +41,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const LIFEOS_DIR = getLifeosDir();
 const CLAUDE_DIR = dirname(LIFEOS_DIR);
-const SEED_ISO = "2026-05-03T23:00:00-07:00";
-const BACKUP_TS = "2026-05-03-23-00-00";
+const migrationTime = new Date().toISOString();
 
 interface MigrationResult {
   file: string;
@@ -95,7 +95,7 @@ function insertFreshnessIntoExistingBlock(content: string): { content: string; a
   }
 
   const injected =
-    `last_updated: ${SEED_ISO}\n` +
+    `last_updated: ${migrationTime}\n` +
     `last_updated_by: migration\n` +
     `convention: lifeos-freshness-v1\n`;
   return {
@@ -107,7 +107,7 @@ function insertFreshnessIntoExistingBlock(content: string): { content: string; a
 function newFrontmatterBlock(entry: ContextFile): string {
   const lines = [
     "---",
-    `last_updated: ${SEED_ISO}`,
+    `last_updated: ${migrationTime}`,
     "last_updated_by: migration",
     "convention: lifeos-freshness-v1",
   ];
@@ -141,7 +141,7 @@ function migrateContent(entry: ContextFile, content: string): { content: string;
 function writeBackup(path: string, content: string): string {
   const backupDir = join(dirname(path), "Backups");
   if (!existsSync(backupDir)) mkdirSync(backupDir, { recursive: true });
-  const backupPath = join(backupDir, `${basename(path, ".md")}-${BACKUP_TS}.md`);
+  const backupPath = join(backupDir, `${basename(path, ".md")}-${migrationTime.replace(/[:.]/g, "-")}.md`);
   writeFileSync(backupPath, content);
   return backupPath;
 }
@@ -167,7 +167,7 @@ function migrateFile(entry: ContextFile, dryRun: boolean): MigrationResult {
     };
   }
 
-  const original = readFileSync(entry.path, "utf-8");
+  const original = readTextLf(entry.path);
   const preHash = strippedHash(original);
 
   let next: string;
@@ -258,7 +258,7 @@ function printSummary(results: MigrationResult[]): void {
 
 function stampStateFile(entry: ContextFile, dryRun: boolean): MigrationResult {
   const file = basename(entry.path);
-  const original = readFileSync(entry.path, "utf-8");
+  const original = readTextLf(entry.path);
   const preHash = strippedHash(original);
 
   const end = original.indexOf("\n---\n", 4);

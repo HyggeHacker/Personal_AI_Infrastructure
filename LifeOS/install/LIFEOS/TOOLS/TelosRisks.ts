@@ -35,18 +35,19 @@
  * THREATMODEL_DATA_DIR, SOCRATES_QUESTIONS_DIR, ACHILLES_REGISTRY_PATH,
  * LIFEOS_INCIDENTS_DIR, SECURITY_POSTURE_PATH, PRINCIPAL_TELOS_PATH.
  *
- * @version 1.0.3
+ * @version 1.0.0.6
  */
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { getClaudeDir } from "./Paths";
 import { loadRegistry, openByRisk, registryPath } from "./Achilles";
+import { readEstate } from "../CASSANDRA/Estate";
 
 const CLAUDE = getClaudeDir();
 
-/** `unknown` is honest when nobody has checked; it never counts as coverage. */
-export const STATE_WORDS = ["none", "partial", "have", "unknown"] as const;
+/** `unknown` is honest when nobody has checked; `outside` marks a risk LifeOS cannot answer (Cassandra ISC-14). Neither counts as coverage. */
+export const STATE_WORDS = ["none", "partial", "have", "unknown", "outside"] as const;
 export type StateWord = (typeof STATE_WORDS)[number];
 export type Level = "Low" | "Medium" | "High" | "Critical";
 
@@ -57,6 +58,8 @@ export interface LinkToken {
   kind: LinkKind;
   /** The id or path the token names (path for runbook/doc, id otherwise). */
   ref: string;
+  /** The link word in front of a TELOS id ("hurts:G2"), when one was written (TelosLinks.md). */
+  rel?: string;
 }
 
 export interface PdrState {
@@ -88,6 +91,8 @@ export interface ParseResult {
   errors: string[];
   /** 1-based line of the `## Risks` heading; null when the section is absent. */
   sectionLine: number | null;
+  /** Ids left as `### Rn: [DROPPED …]` tombstones. They keep their place in the id sequence but are not risks. */
+  dropped?: string[];
 }
 
 export function levelFor(score: number): Level {
@@ -101,7 +106,6 @@ export function levelFor(score: number): Level {
 
 /** Resolved per call so a test (or a tick) that sets LIFEOS_TELOS_PATH after import still lands. */
 export const telosPath = (): string => process.env.LIFEOS_TELOS_PATH ?? join(CLAUDE, "LIFEOS/USER/TELOS/TELOS.md");
-const threatmodelDir = () => process.env.THREATMODEL_DATA_DIR ?? join(CLAUDE, "LIFEOS/USER/SECURITY/THREATMODEL");
 const socratesDir = () => process.env.SOCRATES_QUESTIONS_DIR ?? join(CLAUDE, "LIFEOS/USER/SOCRATES/questions");
 const achillesPath = registryPath;
 const incidentsDir = () => process.env.LIFEOS_INCIDENTS_DIR ?? join(CLAUDE, "LIFEOS/USER/MEMORY/LEARNING/INCIDENTS");
@@ -114,7 +118,7 @@ const LINK_PATTERNS: Array<[LinkKind, RegExp]> = [
   ["register", /^R-\d{3}$/],
   ["socrates", /^SOC-\d{4}$/],
   ["achilles", /^ACH-\d{4}$/],
-  ["incident", /^INC-\d{8}-[a-z0-9-]+$/],
+  ["incident", /^INC-(?:\d{8}-[a-z0-9-]+|\d{4,})$/], // narrative file or Aegis record (Cassandra ISC-33)
   ["posture", /^T\d+(?:\.\d+)?$/],
   ["telos", /^(?:G|C|P|S|M|N|PJ)\d+$/],
 ];
@@ -124,6 +128,9 @@ export function classifyLink(raw: string): LinkToken {
   if (t.startsWith("runbook:")) return { raw: t, kind: "runbook", ref: t.slice("runbook:".length) };
   if (t.startsWith("doc:")) return { raw: t, kind: "doc", ref: t.slice("doc:".length) };
   for (const [kind, re] of LINK_PATTERNS) if (re.test(t)) return { raw: t, kind, ref: t };
+  // "hurts:G2": a TELOS id with its link word. Whether the word is one of the four is TelosLinks' check.
+  const typed = t.match(/^([A-Za-z]+):[ \t]*((?:G|C|P|S|M|PJ)\d+)$/);
+  if (typed) return { raw: t, kind: "telos", ref: typed[2], rel: typed[1].toLowerCase() };
   return { raw: t, kind: "unknown", ref: t };
 }
 
@@ -131,6 +138,8 @@ export function classifyLink(raw: string): LinkToken {
 
 const RISK_HEADING = /^###\s+(R\d+):\s*(.+?)\s*$/;
 const SECTION_HEADING = /^##\s+Risks\b/i;
+/** A dropped risk's heading title: `### R3: [DROPPED — see …]` (RiskRegister.md § Rules). */
+const DROPPED_TITLE = /^\[DROPPED\b/i;
 
 /** Split a `key: value · key: value` bullet into pairs. */
 function parsePairs(body: string): Record<string, string> {
@@ -143,7 +152,7 @@ function parsePairs(body: string): Record<string, string> {
 }
 
 function parsePdr(value: string, field: string, id: string, errors: string[]): PdrState {
-  const m = value.match(/^(none|partial|have|unknown)\b\s*(?:[—–-]+\s*)?(.*)$/is);
+  const m = value.match(/^(none|partial|have|unknown|outside)\b\s*(?:[—–-]+\s*)?(.*)$/is);
   if (!m) {
     errors.push(`${id}: ${field} must open with one of ${STATE_WORDS.join("|")} — got "${value.slice(0, 40)}"`);
     return { state: "none", text: value };
@@ -170,6 +179,8 @@ export function parseRisksMarkdown(md: string): ParseResult {
   if (sectionLine === null) return { risks: [], errors: ["no `## Risks` section found"], sectionLine: null };
 
   const risks: TelosRisk[] = [];
+  const dropped: string[] = [];
+  const order: string[] = []; // every id in document order, tombstones included: a dropped id is never renumbered away
   let cur: { id: string; title: string; line: number; fields: Record<string, string> } | null = null;
   const flush = () => {
     if (!cur) return;
@@ -202,7 +213,13 @@ export function parseRisksMarkdown(md: string): ParseResult {
   for (let i = sectionLine; i < end; i++) {
     const line = lines[i];
     const h = line.match(RISK_HEADING);
-    if (h) { flush(); cur = { id: h[1], title: h[2], line: i + 1, fields: {} }; continue; }
+    if (h) {
+      flush();
+      order.push(h[1]);
+      if (DROPPED_TITLE.test(h[2])) { dropped.push(h[1]); cur = null; continue; }
+      cur = { id: h[1], title: h[2], line: i + 1, fields: {} };
+      continue;
+    }
     if (!cur) continue;
     const b = line.match(/^-\s+(.*)$/);
     if (!b) continue;
@@ -220,13 +237,13 @@ export function parseRisksMarkdown(md: string): ParseResult {
 
   // IDs: unique, zero-indexed, sequential in document order — the TELOS convention.
   const seen = new Set<string>();
-  risks.forEach((r, idx) => {
-    if (seen.has(r.id)) errors.push(`${r.id}: duplicate id`);
-    seen.add(r.id);
-    if (r.id !== `R${idx}`) errors.push(`${r.id}: expected R${idx} at position ${idx} (ids are zero-indexed and never renumbered)`);
+  order.forEach((id, idx) => {
+    if (seen.has(id)) errors.push(`${id}: duplicate id`);
+    seen.add(id);
+    if (id !== `R${idx}`) errors.push(`${id}: expected R${idx} at position ${idx} (ids are zero-indexed and never renumbered)`);
   });
-  if (risks.length === 0) errors.push("`## Risks` section has no `### Rn:` entries");
-  return { risks, errors, sectionLine };
+  if (order.length === 0) errors.push("`## Risks` section has no `### Rn:` entries");
+  return { risks, errors, sectionLine, ...(dropped.length ? { dropped } : {}) };
 }
 
 export function readTelosRisks(path: string = telosPath()): ParseResult {
@@ -256,8 +273,8 @@ function safeJson<T>(path: string): T | null {
 export function liveResolvers(): LinkResolvers & { missing: string[] } {
   const missing: string[] = [];
   const registerIds = new Set<string>();
-  const reg = safeJson<{ risks?: Array<{ id: string }> }>(join(threatmodelDir(), "risk-register.json"));
-  if (reg?.risks) for (const r of reg.risks) registerIds.add(r.id); else missing.push("threatmodel:risk-register.json");
+  const reg = readEstate<{ id: string }>();
+  if (reg.state === "ok") for (const r of reg.risks) registerIds.add(r.id); else missing.push("threatmodel:risk-register.json");
 
   const socratesIds = new Set<string>();
   const socratesActive = new Set<string>();
@@ -322,9 +339,9 @@ const today = () => new Date().toISOString().slice(0, 10);
 /** Open technical Achilles findings per life risk, rolled up through the estate register's telos_ref.
  *  Every parsed risk gets a number, zero included; a missing store reads as zero, never a crash. */
 export function openFindings(ids: string[]): Record<string, number> {
-  const reg = safeJson<{ risks?: Array<{ id: string; telos_ref?: string }> }>(join(threatmodelDir(), "risk-register.json"));
+  const reg = readEstate<{ id: string; telos_ref?: string }>();
   let life: Record<string, number> = {};
-  try { life = openByRisk(loadRegistry().entries, reg?.risks ?? []).life; } catch { life = {}; }
+  try { life = openByRisk(loadRegistry().entries, reg.state === "ok" ? reg.risks : []).life; } catch { life = {}; }
   return Object.fromEntries(ids.map((id) => [id, life[id] ?? 0]));
 }
 
@@ -335,7 +352,7 @@ export function overdue(risks: TelosRisk[], on: string = today()): TelosRisk[] {
 /**
  * A risk nobody is watching: its detect state is `none` or `unknown` AND it links no ACTIVE
  * Socrates question. An unanswerable question is a wish, not a watch; an Achilles link
- * names a weakness, not a detector — neither counts (advisor consult 2026-09-10).
+ * names a weakness without detecting it. Neither counts.
  */
 export function unwatched(risks: TelosRisk[], active: Set<string>): TelosRisk[] {
   return risks.filter((r) => (r.detect.state === "none" || r.detect.state === "unknown") && !r.links.some((l) => l.kind === "socrates" && active.has(l.ref)));

@@ -22,7 +22,7 @@ A COMPLIANT or NON-COMPLIANT verdict on an existing skill, decided by code first
 ## Safety gates
 
 - **The spec-drift check is advisory.** An unreachable URL gets `⏳ skipped (unreachable)` and validation continues. Confirmed drift routes to the principal or an Upgrade-skill recommendation.
-- **The hygiene gate does not see bare first names.** Neither the deny-list nor the gate's name-literal set carries the principal's or the partner's legal first name bare (the deny-list carries the partner's nickname; checked 2026-10-10), so the report also covers a grep of the skill for the principal's and partner's first names (taken from the identity files) and flags any that are not a public citation or detection pattern, along with any hardcoded secret, API key, token or bearer credential (zero tolerance; env var names only).
+- **The hygiene gate does not see bare first names.** Neither the deny-list nor the gate's name-literal set carries the principal's or a household member's legal first name bare, so the report also covers a grep of the skill for those first names (taken from the identity files) and flags any that are not a public citation or detection pattern, along with any hardcoded secret, API key, token or bearer credential (zero tolerance; env var names only).
 
 ## Tool contract
 
@@ -31,7 +31,7 @@ Run from `~/.claude`; every command here is read-only.
 ```bash
 bun LIFEOS/TOOLS/IntentLint.ts skills/<Skill> --json
 bun ~/.claude/LIFEOS/TOOLS/SkillHygieneGate.ts --skill <SkillName>
-find ~/.claude/skills/[SkillName]/ -type d -mindepth 2 -maxdepth 3   # a hit under Intents/ is a finding (nested-intent); elsewhere it is information, not a failure
+fd --hidden --no-ignore --type d --min-depth 2 --max-depth 3 . ~/.claude/skills/[SkillName]/   # a hit under Intents/ is a finding (nested-intent); elsewhere it is information, not a failure
 bun ~/.claude/skills/[SkillName]/Tools/[ToolName].ts --help
 grep -l "### Intent-to-Flag Mapping" ~/.claude/skills/[SkillName]/Intents/*.md
 ```

@@ -4,7 +4,7 @@
  * X API Client — centralized credential loading and auth for all X tools.
  *
  * Credentials come from the LifeOS env file (`~/.claude/.env`, or
- * `$LIFEOS_CONFIG_DIR/.env`). Where the OAuth 2.0 user grant lives is chosen in
+ * never `$LIFEOS_CONFIG_DIR/.env`, which holds no secrets). Where the OAuth 2.0 user grant lives is chosen in
  * the skill config, `<LIFEOS>/USER/CUSTOMIZATIONS/SKILLS/X/Config.md`:
  *
  *   token_store: local          tokens in a 0600 file on this machine; this
@@ -37,9 +37,8 @@ import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { getClaudeDir, getEnvPath, lifeosPath } from "../../../LIFEOS/TOOLS/Paths.ts";
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();  // USERPROFILE covers Windows, where HOME is unset
-const ENV_PATH = process.env.LIFEOS_CONFIG_DIR
-  ? resolve(process.env.LIFEOS_CONFIG_DIR, ".env")
-  : getEnvPath();
+// Canonical .env is the install's (Secrets.ts set writes it), never $LIFEOS_CONFIG_DIR/.env.
+const ENV_PATH = getEnvPath();
 /** Relative paths inside Config.md resolve against the install root (~/.claude by default). */
 export const CONFIG_ROOT = getClaudeDir();
 export const SKILL_CONFIG_PATH = lifeosPath("USER", "CUSTOMIZATIONS", "SKILLS", "X", "Config.md");
@@ -590,10 +589,20 @@ export async function getValidTokens(): Promise<TokenData> {
   });
 }
 
+function apiDestination(url: string): URL {
+  const target = new URL(url);
+  if (target.origin !== new URL(API_BASE).origin || target.username || target.password || !target.pathname.startsWith("/2/")) {
+    throw new XConfigError("Invalid X API destination");
+  }
+  return target;
+}
+
 export async function oauth2Fetch(url: string, method: string = "GET", body?: any): Promise<any> {
+  const target = apiDestination(url);
   const tokens = await getValidTokens();
-  const res = await fetch(url, {
+  const res = await fetch(target, {
     method,
+    redirect: "error",
     headers: {
       Authorization: `Bearer ${tokens.access_token}`,
       ...(body ? { "Content-Type": "application/json" } : {}),
@@ -610,10 +619,12 @@ export async function oauth2Fetch(url: string, method: string = "GET", body?: an
 // --- Bearer token fetch (app-only) ---
 
 export async function bearerFetch(url: string): Promise<any> {
+  const target = apiDestination(url);
   if (!credentials.bearerToken) {
     throw new XConfigError(`Missing X_BEARER_TOKEN in ${ENV_PATH}.`);
   }
-  const res = await fetch(url, {
+  const res = await fetch(target, {
+    redirect: "error",
     headers: { Authorization: `Bearer ${credentials.bearerToken}` },
   });
   if (!res.ok) {

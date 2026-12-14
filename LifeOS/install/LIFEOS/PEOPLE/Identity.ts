@@ -17,6 +17,7 @@ import { statSync } from "node:fs";
 import { handlesOf, loadValidRings, normalizeHandle, OUTSIDE, ringFile, ringOfPerson, RINGS, ringsDir, type Ring, type RingPolicy } from "../RINGS/policy.ts";
 import { contactsVersion, loadRecords } from "./query.ts";
 import type { PersonRecord } from "./types.ts";
+import { fold } from "./NamedIndex.ts";
 
 export const UNKNOWN_ID = "unknown";
 
@@ -71,10 +72,11 @@ export function canonicalId(id: string, ix: Index): string {
 // ── scrubbing ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.\p{L}{2,}/gu;
-const PHONE = /\+?\d[\d\s().-]{5,}\d/g;
+// Every dash and space a number is written with: hyphen, non-breaking hyphen, figure, en and em dash, minus, slash, dot.
+const PHONE = /\+?\d[\d\s().\/\u00a0\u2010-\u2015\u2212-]{5,}\d/g;
 /** A calendar date (ISO, optionally with a time and zone, or day.month.year): digits a note may carry that are not a
  *  number to hide. Year 1900–2099, month 01–12, day 01–31, so a phone written with dashes is not taken for one. */
-const DATE = /\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:[T ][0-2]\d:[0-5]\d(?::[0-5]\d)?(?:\.\d+)?(?:Z|[+-][0-2]\d:?[0-5]\d)?)?(?!\d)|\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d{2}(?!\d)/g;
+const DATE = /\b(?:19|20)\d{2}[ \t]?[–—-][ \t]?(?:19|20)\d{2}(?![\d-])|\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:[T ][0-2]\d:[0-5]\d(?::[0-5]\d)?(?:\.\d+)?(?:Z|[+-][0-2]\d:?[0-5]\d)?)?(?!\d)|\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d{2}(?!\d)/g;
 /** A placeholder for a protected date: control characters around letters, so the phone pattern cannot reach into it. */
 const token = (i: number): string => { let s = ""; let n = i; do { s = String.fromCharCode(97 + (n % 26)) + s; n = Math.floor(n / 26) - 1; } while (n >= 0); return `\u0001${s}\u0002`; };
 const TOKEN = /\u0001([a-z]+)\u0002/g;
@@ -136,6 +138,28 @@ function personOf(id: string, ids: Set<string>, hits: PersonRecord[], ix: Index)
 /** Resolve one handle against a directory given whole; used by tests and one-off callers. */
 export const resolveHandle = (raw: string, dir: Directory): Person | undefined => resolveIn(raw, indexOf(dir));
 
+// ── a declared name ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Spaces collapsed, accents and case folded, so "Ana  Pérez" and "ana perez" are one spelling. */
+const declaredSpelling = (s: string): string => fold(s.trim().replace(/\s+/g, " "));
+
+/** The one human the principal declared by exactly this name or nickname, with the name their record carries.
+ *  Only a declared spelling counts: no fragment, word-order or similarity match, and two humans sharing it is
+ *  ambiguous, never a guess (public discussion #3174, @MatiasBarboza). Organizations are not people. */
+export function declaredPerson(name: string, ix: Index): { ok: true; id: string; name: string } | { ok: false; reason: "not found" | "ambiguous" } {
+  const want = declaredSpelling(name);
+  if (!want) return { ok: false, reason: "not found" };
+  const humans = new Set<string>();
+  for (const r of ix.byId.values()) {
+    if (r.isOrganization) continue;
+    if ([r.name, r.nickname].some(n => typeof n === "string" && declaredSpelling(n) === want)) humans.add(canonicalId(r.id, ix));
+  }
+  if (humans.size !== 1) return { ok: false, reason: humans.size ? "ambiguous" : "not found" };
+  const id = [...humans][0]!;
+  const recorded = ix.byId.get(id)?.name?.trim();
+  return recorded ? { ok: true, id, name: recorded } : { ok: false, reason: "not found" };
+}
+
 // ── the live directory ──────────────────────────────────────────────────────────────────────────────────────────
 
 let cache: { key: string; index: Index } | null = null;
@@ -172,7 +196,7 @@ export function identify(raw: string): Person | undefined {
 
 // ── what reaches the record ─────────────────────────────────────────────────────────────────────────────────────
 
-/** The id as a STATVS row may hold it (Relay ISC-427). A People id keyed by an address (`email:<addr>`) would put the
+/** The id as a Replay row may hold it (Relay ISC-427). A People id keyed by an address (`email:<addr>`) would put the
  *  address on the record, so such an id is written as a hash of itself: stable, joinable by hashing, and carrying no
  *  address. */
 export function recordableId(id: string): string {

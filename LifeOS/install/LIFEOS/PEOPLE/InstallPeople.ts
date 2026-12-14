@@ -6,9 +6,7 @@
  *   bun ~/.claude/LIFEOS/PEOPLE/InstallPeople.ts --uninstall # remove
  *   bun ~/.claude/LIFEOS/PEOPLE/InstallPeople.ts --status    # check
  *
- * darwin-only for v0, the same shape as InstallSocrates.ts (Atlas's Linux systemd
- * pattern ports over when a Linux install needs it). Idempotent: install tears the
- * prior unit down before bootstrapping.
+ * The macOS installer uses the same launchd setup pattern as InstallSocrates.ts. Reinstalling replaces the previous unit.
  *
  * The job carries RunAtLoad=false, so installing it never itself rewrites the
  * people store. The installer prints the earliest possible next fire so the
@@ -18,13 +16,14 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { installVerb } from "../TOOLS/lib/InstallVerb";
+import { claudeDirFor } from "../TOOLS/Paths";
 
 const HOME = process.env.HOME || "";
 const LABEL = "com.lifeos.people";
 const INTERVAL_SECONDS = 3600;
-const TEMPLATE = join(HOME, ".claude/LIFEOS/PEOPLE", `${LABEL}.plist.template`);
+const TEMPLATE = join(claudeDirFor(process.env, HOME), "LIFEOS/PEOPLE", `${LABEL}.plist.template`);
 const TARGET = join(HOME, "Library/LaunchAgents", `${LABEL}.plist`);
-const LOG_DIR = join(HOME, ".claude/LIFEOS/MEMORY/OBSERVABILITY");
+const LOG_DIR = join(claudeDirFor(process.env, HOME), "LIFEOS/MEMORY/OBSERVABILITY");
 
 async function run(cmd: string[]): Promise<{ ok: boolean; out: string; err: string }> {
   const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });

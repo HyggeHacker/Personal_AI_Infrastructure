@@ -7,17 +7,21 @@ import { Admission } from "./Admission";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { mtime } from "./Cache";
 import { noteHerdr } from "./producers/Herdr";
+import { rexRefresh } from "../../hooks/lib/rex-core";
 import { prepareVersions } from "./producers/Versions";
 import { contextInput } from "./producers/Startup";
 import { privateExtension } from "./Private";
 import { payment } from "./producers/UsageView";
+import { fitRows } from "./Width";
 
 /** One raw stdin payload, 0600, then the flag is consumed so this never loops. Diagnostic only. */
 export function captureStdin(state: State): void {
   const flag = state.cache.path("sl-capture");
   if (mtime(flag) === 0) return;
   const payload = state.cache.path("sl-payload.json");
-  writeFileSync(payload, state.rawInput, { mode: 0o600 });
+  // Remove whatever sits there first (a symlink included) and create the file fresh, so the write never follows a link.
+  rmSync(payload, { force: true });
+  writeFileSync(payload, state.rawInput, { mode: 0o600, flag: "wx" });
   chmodSync(payload, 0o600);
   rmSync(flag, { force: true });
 }
@@ -37,6 +41,13 @@ export function produce(state: State): void {
   state.pay = payment(state);
   privateExtension()?.saveStdin({ label: state.pay.label, transcript: state.transcript, env: state.env, cacheRoot: state.cache.root, rawInput: state.rawInput });
   noteHerdr(state);
+  // Rex: move the minutes on the session status line ("Working 12m"). One small file read; writes
+  // only when the text changed, and never spawns. Outside Rex it returns at once.
+  // Once after each turn end it hands over to rex-status, which re-sends the root record over
+  // Claude Code's own report and repaints the labels; that one tick may spawn the rex CLI.
+  try {
+    if (rexRefresh() === 'reassert') require("../../hooks/lib/rex-status").rexReassert();
+  } catch { /* display only */ }
 }
 
 export interface RenderOptions { produce?: boolean }
@@ -68,7 +79,9 @@ export function render(state: State, selected: readonly Section[] = sections, op
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(name, signal);
   try {
     try {
-      for (const section of selected) frame.append(section.render(state));
+      // Every section draws in order (the chips prepare the header), then the frame keeps what fits the pane's rows.
+      const drawn = selected.map((section) => ({ priority: section.priority, text: section.render(state), alt: section.fallback && ((): string => section.fallback!(state)) }));
+      frame.append(fitRows(drawn, state.geometry.budget, !state.geometry.phone));
     } catch (error) {
       if (error instanceof InvariantViolation) throw error;
       process.stderr.write(`statusline: ${error instanceof Error ? error.message : "section failed"}\n`);

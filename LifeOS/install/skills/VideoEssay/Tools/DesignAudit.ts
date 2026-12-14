@@ -1026,12 +1026,12 @@ export class AuditBrowser {
   }
 
   /** Open a composed project's entry file, wait for __essayReady (and the font gate when present), install the agent. */
-  async open(file: string, readyTimeoutMs = 180_000): Promise<AuditPage> {
+  async open(file: string, readyTimeoutMs = 180_000, o: { watchRequests?: boolean } = {}): Promise<AuditPage> {
     const { targetId } = await this.cdp.send("Target.createTarget", { url: "about:blank" });
     const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
     const page = new AuditPage(this.cdp, sessionId, targetId);
     try {
-      await page.load(file, readyTimeoutMs);
+      await page.load(file, readyTimeoutMs, o);
       return page;
     } catch (e) {
       await page.close();
@@ -1054,6 +1054,8 @@ export class AuditBrowser {
 
 export class AuditPage {
   readonly errors: string[] = [];
+  /** Every URL the page asked for since load began, when opened with watchRequests (Network.requestWillBeSent). */
+  readonly requests: string[] = [];
   private loaded = false;
   constructor(private cdp: CdpClient, private sessionId: string, private targetId: string) {
     cdp.on((method, params, sid) => {
@@ -1061,11 +1063,13 @@ export class AuditPage {
       if (method === "Runtime.exceptionThrown") this.errors.push(String(params?.exceptionDetails?.exception?.description ?? params?.exceptionDetails?.text ?? "page error").split("\n")[0]);
       if (method === "Runtime.consoleAPICalled" && params?.type === "error") this.errors.push(`console.error: ${(params.args ?? []).map((a: any) => a.value ?? a.description ?? "").join(" ").slice(0, 300)}`);
       if (method === "Page.loadEventFired") this.loaded = true;
+      if (method === "Network.requestWillBeSent" && typeof params?.request?.url === "string") this.requests.push(params.request.url);
     });
   }
 
-  async load(file: string, readyTimeoutMs: number): Promise<void> {
+  async load(file: string, readyTimeoutMs: number, o: { watchRequests?: boolean } = {}): Promise<void> {
     const s = this.sessionId;
+    if (o.watchRequests) await this.cdp.send("Network.enable", {}, s);
     await this.cdp.send("Runtime.enable", {}, s);
     await this.cdp.send("Page.enable", {}, s);
     await this.cdp.send("DOM.enable", {}, s);
@@ -1093,8 +1097,12 @@ export class AuditPage {
     await this.eval(`(${pageAgent.toString()})(), true`);
   }
 
-  async eval<T>(expression: string, opts: { awaitPromise?: boolean; timeoutMs?: number } = {}): Promise<T> {
-    const res = await this.cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: !!opts.awaitPromise }, this.sessionId, opts.timeoutMs ?? 60_000);
+  /**
+   * Evaluate in the page. `timeoutMs` bounds the wait for CDP's answer; `runMs` is CDP's own Runtime.evaluate timeout,
+   * which terminates the script in the page when it runs longer (a runaway loop), so the renderer is free again.
+   */
+  async eval<T>(expression: string, opts: { awaitPromise?: boolean; timeoutMs?: number; runMs?: number } = {}): Promise<T> {
+    const res = await this.cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: !!opts.awaitPromise, ...(opts.runMs ? { timeout: opts.runMs } : {}) }, this.sessionId, opts.timeoutMs ?? 60_000);
     if (res?.exceptionDetails) throw new Error(`page evaluation failed: ${String(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text).split("\n").slice(0, 2).join(" ")}`);
     return res?.result?.value as T;
   }
@@ -1103,6 +1111,12 @@ export class AuditPage {
   call<T>(method: string, args: unknown[] = [], t?: number): Promise<T> {
     const seek = t === undefined ? "" : `__veAudit.seek(${JSON.stringify(t)}), `;
     return this.eval<T>(`(${seek}__veAudit.${method}(${args.map((a) => JSON.stringify(a)).join(", ")}))`);
+  }
+
+  /** The whole frame as PNG bytes, as painted now (Preview.ts writes these). */
+  async cdpPng(): Promise<Buffer> {
+    const res = await this.cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: FRAME.w, height: FRAME.h, scale: 1 }, captureBeyondViewport: false, fromSurface: true }, this.sessionId);
+    return Buffer.from(String(res.data), "base64");
   }
 
   async screenshot(clip: Rect): Promise<Bitmap> {
@@ -1872,7 +1886,7 @@ export function checkGitFonts(repos: string[] = forbiddenRunRoots()): CheckRepor
 const AUDIT_SUFFIX = "--audit";
 
 /** Remove a directory this tool created, only inside `root` (symlinks dereferenced before the boundary check). */
-function removeOwned(dir: string, root: string, suffix: string): void {
+export function removeOwned(dir: string, root: string, suffix: string): void {
   if (!existsSync(dir)) return;
   const real = realpathSync(dir), realRoot = realpathSync(root);
   invariant(real.startsWith(realRoot + sep) && real.endsWith(suffix), `refusing to remove ${real}: not an audit directory under ${realRoot}`);
@@ -1885,7 +1899,7 @@ const clone = (src: string, dst: string) => copyFileSync(src, dst, fsc.COPYFILE_
  * Copy what staging reads (run.json, Script.json under the audit slug, the timeline and audio, Assets, Source) into a
  * temp run, so stageRun writes public/runs/<slug>--audit and never touches the stage a render of the real run may be reading.
  */
-function copyRunForAudit(runDir: string, script: Script): string {
+export function copyRunForAudit(runDir: string, script: Script): string {
   const tmp = mkdtempSync(join(tmpdir(), "ve-audit-run-"));
   const p = runPaths(runDir), q = runPaths(tmp);
   const slug = `${script.slug}${AUDIT_SUFFIX}`;
@@ -1902,11 +1916,17 @@ function copyRunForAudit(runDir: string, script: Script): string {
     mkdirSync(to, { recursive: true });
     for (const f of readdirSync(dir)) if (lstatSync(join(dir, f)).isFile()) clone(join(dir, f), join(to, f));
   }
+  // A concept run's scenes and the manifest Build checks them against: the same bytes, so the same sha256.
+  const scenes = join(runDir, "Scenes");
+  if (existsSync(scenes)) {
+    mkdirSync(join(tmp, "Scenes"), { recursive: true });
+    for (const f of readdirSync(scenes)) if ((f.endsWith(".scene.ts") || f === "manifest.json") && lstatSync(join(scenes, f)).isFile()) clone(join(scenes, f), join(tmp, "Scenes", f));
+  }
   return tmp;
 }
 
 /** Stage and compose a run dir through the skill's own functions; returns the project entry and a cleanup. */
-async function composeForAudit(runDir: string): Promise<{ entry: string; cleanup: () => void }> {
+export async function composeForAudit(runDir: string): Promise<{ entry: string; cleanup: () => void }> {
   const slug = readJson<Script>(runPaths(runDir).script).slug;
   invariant(slug.endsWith(AUDIT_SUFFIX) || slug === TYPES_SLUG, `refusing to stage ${slug}: the audit stages only its own copies (…${AUDIT_SUFFIX}, ${TYPES_SLUG})`);
   const runsDir = join(publicDir(), "runs");
@@ -1955,9 +1975,17 @@ export function synthesizeTypesRun(dir: string, types: string[]): void {
     screenshot: { type: "screenshot", url: "https://example.com/screenshot" },
     scroll: { type: "scroll", url: "https://example.com/scroll" },
     zoom: { type: "zoom", url: "https://example.com/zoom", selector: "main" },
+    tree: { type: "tree", items: [{ name: "recipes", depth: 0, dir: true }, { name: "SKILL.md", depth: 1, key: true, note: "required" }, { name: "references", depth: 1, dir: true }] },
+    editor: { type: "editor", file: "SKILL.md", lines: ["---", "name: recipes", "description: Plans the week of meals.", "---", "", "# Recipes"] },
+    terminal: { type: "terminal", title: "A fresh chat", turns: [{ from: "you", lines: ["plan dinners for the week"] }, { from: "skill", lines: ["using skill: recipes"] }, { from: "ai", lines: ["Here is a plan for seven dinners."] }], skills: { names: ["recipes", "budget"], lit: 0 } },
+    stack: { type: "stack", skills: ["recipes", "budget", "travel", "notes"], lit: 1, tag: "names only at startup", stages: [{ caption: "At startup" }, { caption: "When it matches", panel: "full instructions" }] },
+    sort: { type: "sort", note: { title: "Notes", items: ["buy flour", "who books the venue"] }, summary: { title: "Summary", sections: [{ label: "Action items", items: [{ from: 0, text: "buy flour" }] }, { label: "Open questions", items: [{ from: 1, text: "venue has no owner", flag: true }] }] } },
+    fanout: { type: "fanout", banner: "One folder", center: "recipes", targets: [{ label: "The app" }, { label: "The terminal" }] },
+    grow: { type: "grow", file: "SKILL.md", lines: ["# Recipes", "- Plan seven dinners"], adds: [{ text: "- No nuts" }, { text: "- Shop on Sunday" }], models: [{ label: "Model A" }, { label: "Model B" }] },
   };
   // It opens and closes on the page: the closing read beat covers the end-screen window, so every insert starts before it.
-  const order = ["read", ...types.filter((t) => t !== "read"), "read"];
+  // A bespoke scene is its run's own module, held to its contract by SceneCheck.ts (lint and preview), not by this run.
+  const order = ["read", ...types.filter((t) => t !== "read" && t !== "scene"), "read"];
   const unknown = order.filter((t) => t !== "read" && !visuals[t]);
   invariant(unknown.length === 0, `no synthesized visual for type(s) ${unknown.join(", ")}: add one to synthesizeTypesRun`);
   const SPAN = 4, TAIL = END_SCREEN_WINDOW_S + 4;
@@ -1976,7 +2004,7 @@ export function synthesizeTypesRun(dir: string, types: string[]): void {
   const total = starts[starts.length - 1] + TAIL;
   invariant(starts.slice(1, -1).every((s0) => s0 + SPAN <= total - END_SCREEN_WINDOW_S), "every synthesized insert must end before the end-screen window");
   const url = "https://example.com/every-visual-type";
-  writeJson(p.meta, { slug: TYPES_SLUG, title: "Every visual type", mode: "voice", narrator: "da", source: { url, title: "Every visual type" }, createdAt: new Date(0).toISOString() });
+  writeJson(p.meta, { slug: TYPES_SLUG, title: "Every visual type", mode: "voice", narrator: "da", picture: "page", source: { url, title: "Every visual type" }, createdAt: new Date(0).toISOString() });
   writeJson(p.script, { title: "Every visual type", slug: TYPES_SLUG, targetMinutes: total / 60, source: { url, title: "Every visual type", author: "" }, beats });
   writeJson(p.timeline, { fps: 30, gap: 0, total, narration: "narration.wav", beats: beats.map((b, n) => ({ id: b.id, start: starts[n], end: starts[n] + spans[n], words: words[n], chunk: "" })) });
   mkdirSync(p.narration, { recursive: true });

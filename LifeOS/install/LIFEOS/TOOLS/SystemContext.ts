@@ -5,10 +5,8 @@ import { createHash } from 'node:crypto';
 import { extractSection, markdownHeadings, searchSections } from './ContextLoad';
 
 export const CORE_SOURCES: Record<string,string> = {
-  router:'CLAUDE.md', constitution:'LIFEOS/LIFEOS_SYSTEM_PROMPT.md',
-  operations:'LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md',
-  algorithm:'LIFEOS/ALGORITHM/LATEST',
-  'algorithm-reference':'LIFEOS/ALGORITHM/AlgorithmReference.md',
+  constitution:'LIFEOS/CONSTITUTION.md',
+  preferences:'LIFEOS/USER/CONFIG/PREFERENCES.md',
   projects:'LIFEOS/USER/PROJECTS.md', telos:'LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md',
   principal:'LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md',
   assistant:'LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md',
@@ -19,6 +17,29 @@ export const CORE_SOURCES: Record<string,string> = {
 };
 const ROOT=resolve(import.meta.dir,'../..');
 export const DISCOVERY_LIMIT=50;
+/** Most characters one `load` prints, so a long source survives a tool-output cap (Codex's model-chosen
+ * max_output_tokens, Claude Code's Bash cap) as explicit pages instead of a silently cut head. public issue #3092 */
+export const LOAD_PAGE_CHARS=24_000;
+/** One page of `content` from `offset`, cut at a line end when one falls in the page's second half; next is null on the last page. */
+export function loadPage(content:string,offset:number,size=LOAD_PAGE_CHARS):{text:string;next:number|null} {
+  if(offset>0&&offset>=content.length)throw Error(`Offset ${offset} is past the end of the source (${content.length} characters)`);
+  if(content.length-offset<=size)return {text:content.slice(offset),next:null};
+  const cut=content.lastIndexOf('\n',offset+size-1);
+  const end=cut>offset+size/2?cut+1:offset+size;
+  return {text:content.slice(offset,end),next:end};
+}
+function loadOutput(id:string,args:string[],root:string):string {
+  const at=args.indexOf('--offset');
+  const heading=(at===-1?args:args.slice(0,at)).concat(at===-1?[]:args.slice(at+2));
+  if(heading.length>1||(at!==-1&&args[at+1]===undefined))throw Error('Usage: SystemContext.ts load <source> [exact heading] [--offset N]');
+  const offset=at===-1?0:discoveryOffset(args[at+1]);
+  const s=readSource(id,heading[0],root),page=loadPage(s.content,offset);
+  const range=offset>0||page.next!==null?`Page: characters ${offset}-${page.next??s.content.length} of ${s.content.length}\n`:'';
+  const head=`Source: ${s.path}\nSHA256: ${s.sha256}\n${range}\n${page.text}`;
+  if(page.next===null)return `${head}\n\nEND SYSTEM CONTEXT: ${id}`;
+  const cmd=['bun LIFEOS/TOOLS/SystemContext.ts load',id,...(heading[0]===undefined?[]:[JSON.stringify(heading[0])]),'--offset',String(page.next)].join(' ');
+  return `${head}\n\nCONTINUED: this is not the whole source. Run \`${cmd}\` for the next page; ${id} is not loaded until its last page has been read.`;
+}
 const within=(file:string,root:string)=>{const r=relative(root,file);return r!==''&&r!=='..'&&!r.startsWith('..'+sep)&&!isAbsolute(r)};
 function discoveryBase(kind:'docs'|'skills',root:string):string {
   const base=realpathSync(join(root,kind==='docs'?'LIFEOS/DOCUMENTATION':'skills'));
@@ -85,13 +106,7 @@ export function sourcePath(id:string,root=ROOT):string {
     let file=realpathSync(join(root,CORE_SOURCES[id]));
     const roots=[realpathSync(root)];
     for(const part of ['LIFEOS/USER','LIFEOS/MEMORY']){try{roots.push(realpathSync(join(root,part)))}catch{}}
-    if(id==='algorithm') {
-      if(!within(file,roots[0])||!statSync(file).isFile())throw Error('Algorithm pointer escapes install root');
-      const version=readFileSync(file,'utf8').trim();
-      if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('Invalid Algorithm version pointer');
-      file=realpathSync(join(root,'LIFEOS/ALGORITHM',`v${version}.md`));
-    }
-    const allowedRoots=id==='algorithm'?[roots[0]]:roots;
+    const allowedRoots=roots;
     if(!file.endsWith('.md')||!allowedRoots.some(base=>within(file,base))||!statSync(file).isFile())throw Error('Core source escapes registered roots');
     return file;
   }
@@ -113,7 +128,7 @@ export function sourceList(root=ROOT) {
   const skills=readdirSync(join(root,'skills'),{withFileTypes:true}).filter(d=>!d.name.startsWith('.')&&(d.isDirectory()||d.isSymbolicLink())).flatMap(d=>{
     const id='skill:'+d.name;try{return [{id,path:sourcePath(id,root)}]}catch{return []}
   });
-  return [...Object.entries(CORE_SOURCES).map(([id,path])=>({id,path:id==='algorithm'?sourcePath(id,root):join(root,path)})),...skills];
+  return [...Object.entries(CORE_SOURCES).map(([id,path])=>({id,path:join(root,path)})),...skills];
 }
 export function systemContext(args:string[],root=ROOT):string {
   const [cmd,id,...rest]=args;
@@ -124,7 +139,7 @@ export function systemContext(args:string[],root=ROOT):string {
   }
   if(cmd==='list'&&!id)return JSON.stringify(sourceList(root),null,2);
   if(cmd==='list'&&id&&!rest.length){const s=readSource(id,undefined,root);return JSON.stringify({id,path:s.path,headings:markdownHeadings(s.content).map(h=>h.text)},null,2)}
-  if(cmd==='load'&&id&&rest.length<=1){const s=readSource(id,rest[0],root);return `Source: ${s.path}\nSHA256: ${s.sha256}\n\n${s.content}\n\nEND SYSTEM CONTEXT: ${id}`}
+  if(cmd==='load'&&id&&rest.length<=3)return loadOutput(id,rest,root);
   if(cmd==='search'&&id&&rest.length<=1){
     if(!id.trim())throw Error('Empty query');
     if(rest[0]?.startsWith('skill:')){
@@ -141,6 +156,6 @@ export function systemContext(args:string[],root=ROOT):string {
     }).filter(h=>h.matches.length);
     return JSON.stringify({scope:ids,hits,note:'Literal search; zero matches does not prove irrelevant or absent context. Use the router and source headings.'},null,2);
   }
-  throw Error('Usage: SystemContext.ts list [source] | list <docs|skills> [offset] | search <query> [source] | search <query> <docs|skills> [offset] | load <source> [exact heading]');
+  throw Error('Usage: SystemContext.ts list [source] | list <docs|skills> [offset] | search <query> [source] | search <query> <docs|skills> [offset] | load <source> [exact heading] [--offset N]');
 }
 if(import.meta.main){try{console.log(systemContext(process.argv.slice(2)))}catch(e){console.error(String(e));process.exitCode=1}}

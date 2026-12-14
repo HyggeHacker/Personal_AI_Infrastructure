@@ -18,16 +18,18 @@
  * or empty config exits 1 and points at Setup.md.
  *
  * @author LifeOS
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { GoogleGenAI } from "@google/genai";
 import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models";
 import { getClaudeDir, getEnvPath } from "../../../LIFEOS/TOOLS/Paths.ts";
-import { writeFile, readFile, mkdir } from "node:fs/promises";
-import { dirname, extname, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { dirname, extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { existsSync, readFileSync } from "node:fs";
+import { atomicWrite } from "../../../LIFEOS/TOOLS/lib/Boundary.ts";
 
 // ============================================================================
 // Environment Loading
@@ -181,7 +183,7 @@ interface CLIArgs {
   references: string[];
   size: GeminiSize;
   aspectRatio: AspectRatio;
-  output: string;
+  output?: string;
 }
 
 // ============================================================================
@@ -191,7 +193,6 @@ interface CLIArgs {
 const DEFAULTS = {
   size: "2K" as GeminiSize,
   aspectRatio: "1:1" as AspectRatio,
-  output: "/tmp/headshot.png",
 };
 
 const GEMINI_SIZES: GeminiSize[] = ["1K", "2K", "4K"];
@@ -262,7 +263,7 @@ OPTIONS:
                            Options: 1K, 2K, 4K
   --aspect-ratio <ratio>   Image aspect ratio (default: 1:1)
                            Options: 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9
-  --output <path>          Output file path (default: /tmp/headshot.png)
+  --output <path>          Output file path (default: a timestamped PNG in USER Headshot/generated-headshots)
   --help, -h               Show this help message
 
 EXAMPLES:
@@ -316,7 +317,6 @@ function parseArgs(argv: string[]): CLIArgs {
   const parsed: Partial<CLIArgs> & { references: string[] } = {
     size: DEFAULTS.size,
     aspectRatio: DEFAULTS.aspectRatio,
-    output: DEFAULTS.output,
     references: [],
   };
 
@@ -449,7 +449,7 @@ async function generateHeadshot(args: CLIArgs): Promise<void> {
   parts.push({ text: enhancedPrompt });
 
   const response = await ai.models.generateContent({
-    model: CROSS_VENDOR.geminiImage,
+    model: CROSS_VENDOR.geminiImagePro,
     contents: [{ parts }],
     config: {
       responseModalities: ["TEXT", "IMAGE"],
@@ -477,10 +477,10 @@ async function generateHeadshot(args: CLIArgs): Promise<void> {
     throw new CLIError("No image data returned from Gemini API");
   }
 
-  const imageBuffer = Buffer.from(imageData, "base64");
-  await mkdir(dirname(resolve(args.output)), { recursive: true });
-  await writeFile(args.output, imageBuffer);
-  console.log(`✅ Headshot saved to ${args.output}`);
+  const stamp = new Date().toISOString().slice(0, 19).replace("T", "-").replaceAll(":", "");
+  const output = resolve(args.output ?? join(dirname(configPath()), "generated-headshots", `${stamp}_headshot-${crypto.randomUUID()}.png`));
+  atomicWrite(output, Buffer.from(imageData, "base64"), { mode: 0o600 });
+  console.log(`✅ Headshot saved to ${output}`);
 }
 
 // ============================================================================

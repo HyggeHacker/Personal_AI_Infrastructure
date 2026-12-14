@@ -10,10 +10,12 @@
  *   bun LIFEOS/ERRATA/Errata.ts v4 rules build|show|search   (same)
  *
  * Sources are a fixed list, never a crawler. Most resolve through SystemContext.ts (the existing
- * registry of doctrine files): the system prompt (`constitution`), OPERATIONAL_PREFERENCES (`operations`,
- * domain sections included since 2026-10-25), the current Algorithm (`algorithm`, via
- * LATEST), the DA's Writing Style section (`assistant`), and CLAUDE.md's rule sections (`router`,
- * without the three pointer lists). Two on-demand rule files the system prompt points at are not
+ * registry of doctrine files): the Constitution (`constitution`, which since 2026-11-06 also holds
+ * the Algorithm's sections and the system routes CLAUDE.md carried), PREFERENCES (`operations`,
+ * domain sections included since 2026-10-25) and the DA's Writing Style section (`writing`, from
+ * `assistant`). The `algorithm` and `router` sources retired with the Algorithm's move into the
+ * Constitution and CLAUDE.md's deletion: their old `algo.*` and `router.*` ids resolve to nothing
+ * and count as stale in Coverage. Two on-demand rule files the Constitution points at are not
  * SystemContext core sources, so they are named here by path and held to the same containment
  * (inside the LifeOS root, a regular .md file): `LIFEOS/RULES/SelfHealing.md` (where a fix may live,
  * including the two classes of hook it admits) and `LIFEOS/RULES/Verification.md` (the eight
@@ -36,18 +38,18 @@
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
+import { foldAccents } from "../TOOLS/lib/FoldText";
+import { uniKey } from "../TOOLS/lib/UnicodeKey"; // public discussion #3107
 import { CORE_SOURCES, sourcePath } from "../TOOLS/SystemContext";
 import { v4Dir } from "./Exchanges";
 
 type SourceSpec = { prefix: string; context: string; file?: never } | { prefix: string; file: string; context?: never };
 export const RULE_SOURCES = {
   constitution: { prefix: "sp", context: "constitution" },
-  operations: { prefix: "ops", context: "operations" },
-  algorithm: { prefix: "algo", context: "algorithm" },
+  operations: { prefix: "ops", context: "preferences" },
   writing: { prefix: "write", context: "assistant" },
-  router: { prefix: "route", context: "router" },
   selfhealing: { prefix: "heal", file: "LIFEOS/RULES/SelfHealing.md" },
   verification: { prefix: "verif", file: "LIFEOS/RULES/Verification.md" },
 } as const satisfies Record<string, SourceSpec>;
@@ -58,6 +60,9 @@ export type RuleKind = "bullet" | "numbered" | "row" | "paragraph" | "block";
 export type Rule = { id: string; source: RuleSource; path: string[]; kind: RuleKind; text: string; hash: string };
 export type RuleIndex = {
   version: 1;
+  /** The index quotes rule text, paths included, as it stood at build time: ReferenceCheck skips it as a generated
+   *  record, the JSON form of the `references: historical` frontmatter marker (public issue #2750, @gjaworski86). */
+  references?: "historical";
   built: string;
   sources: Record<string, { file: string; sha256: string; rules: number }>;
   rules: Rule[];
@@ -68,13 +73,10 @@ export type RuleIndex = {
 const MIN_RULE_CHARS = 40;
 /** Word-set overlap at which an edited unit inherits a vanished unit's id. */
 export const CARRY_MIN_JACCARD = 0.6;
-/** CLAUDE.md sections that are pointer lists, not rules. */
-const ROUTER_POINTER_SECTIONS = /^(LifeOS System Docs|Principal — Identity & Voice|Principal — Life Goals)\b/;
 
 /** Which heading paths of a source hold its rules. Pure. */
 export function includePath(source: RuleSource, path: readonly string[]): boolean {
   if (source === "writing") return path[0] === "Writing Style";
-  if (source === "router") return path.length > 0 && !ROUTER_POINTER_SECTIONS.test(path[0]!);
   return true;
 }
 
@@ -83,8 +85,7 @@ export const normalizeRuleText = (s: string): string => s.replace(/\s+/g, " ").t
 export const ruleHash = (text: string): string => sha(normalizeRuleText(text)).slice(0, 16);
 
 export function slug(heading: string | undefined): string {
-  const s = (heading ?? "").toLowerCase().replace(/`/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return (s.slice(0, 32).replace(/-+$/, "") || "top");
+  return uniKey((heading ?? "").replace(/`/g, ""), { max: 32, fallback: "top" }); // a non-Latin heading keeps its own id (public discussion #3107)
 }
 
 const baseId = (source: RuleSource, path: readonly string[], text: string): string =>
@@ -195,7 +196,7 @@ const STOP = new Set(("the and for that this with you your are was were but not 
 /** Lowercase word tokens, stopwords out, each cut to its first five letters (a crude stem that joins verify/verification, deploy/deployment). Pure. */
 export function tokens(text: string): string[] {
   const out: string[] = [];
-  for (const w of text.toLowerCase().match(/[a-z][a-z0-9']+/g) ?? []) {
+  for (const w of foldAccents(text).match(/\p{L}[\p{L}\p{N}']+/gu) ?? []) {
     if (w.length < 3 || STOP.has(w)) continue;
     const t = w.replace(/'s$/, "").slice(0, 5);
     if (!STOP.has(t)) out.push(t);
@@ -325,11 +326,25 @@ export function validRuleIndex(x: unknown): x is RuleIndex {
   return true;
 }
 
+/**
+ * Sources that were rule sources once and are not now (2026-11-06). A stored index written before the
+ * change still carries their rules; they are dropped on load, which is how a vanished rule retires
+ * (its id resolves to nothing), so the index still validates and carryIds still runs for the
+ * sources that remain. Pure.
+ */
+export const RETIRED_SOURCES: readonly string[] = ["algorithm", "router"];
+export function withoutRetiredSources(x: unknown): unknown {
+  if (!x || typeof x !== "object" || !Array.isArray((x as RuleIndex).rules)) return x;
+  const ix = x as RuleIndex;
+  const sources = ix.sources && typeof ix.sources === "object" ? Object.fromEntries(Object.entries(ix.sources).filter(([s]) => !RETIRED_SOURCES.includes(s))) : ix.sources;
+  return { ...ix, sources, rules: ix.rules.filter((r) => !RETIRED_SOURCES.includes((r as Rule | null)?.source as string)) };
+}
+
 export function loadRuleIndex(dir = v4Dir()): RuleIndex | null {
   const p = rulesPath(dir);
   if (!existsSync(p)) return null;
   try {
-    const x: unknown = JSON.parse(readFileSync(p, "utf8"));
+    const x = withoutRetiredSources(JSON.parse(readFileSync(p, "utf8")));
     return validRuleIndex(x) ? x : null;
   } catch { return null; }
 }
@@ -355,9 +370,8 @@ export function liveSources(root = CLAUDE_ROOT): SourceText[] {
     if (spec.file !== undefined) return { source, file: spec.file, text: readFileSync(containedSourcePath(spec.file, root), "utf8") };
     const ctx = spec.context;
     const abs = sourcePath(ctx, root);
-    // Named by install path (USER sources resolve through a symlink); the Algorithm by its versioned file.
-    const file = ctx === "algorithm" ? `LIFEOS/ALGORITHM/${basename(abs)}` : CORE_SOURCES[ctx]!;
-    return { source, file, text: readFileSync(abs, "utf8") };
+    // Named by install path (USER sources resolve through a symlink).
+    return { source, file: CORE_SOURCES[ctx]!, text: readFileSync(abs, "utf8") };
   });
 }
 
@@ -367,7 +381,7 @@ export function assembleIndex(texts: SourceText[], previous: RuleIndex | null, n
   const { rules, carried } = carryIds(fresh, previous?.rules ?? null);
   const sources: RuleIndex["sources"] = {};
   for (const t of texts) sources[t.source] = { file: t.file, sha256: sha(t.text), rules: rules.filter((r) => r.source === t.source).length };
-  return { version: 1, built: now.toISOString(), sources, rules, carried };
+  return { version: 1, references: "historical", built: now.toISOString(), sources, rules, carried };
 }
 
 /** Rebuild and atomically write the index. */

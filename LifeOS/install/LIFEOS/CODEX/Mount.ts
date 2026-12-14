@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Mount.ts — make a Codex CLI home a mirror of THIS LifeOS install.
  *
  * "Mirror" means symlinks and one generated file, never copies:
@@ -41,6 +41,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { invariant } from "../TOOLS/Invariant.ts";
+import { hasPosixModes } from "../../hooks/lib/portable-path"; // public issue #3247, @chris-wickes
 import { renderAgentsMd, sameRender } from "./Render.ts";
 import { renderSkillView } from "./SkillCatalog.ts";
 import { CODEX_EVENTS, EVENT_BUDGET_S, daName, type CodexEvent } from "./Bridge.ts";
@@ -53,6 +54,10 @@ export const STATE_DIR = join(LIFEOS_DIR, "USER", "CODEX");
 export const PROJECT_DOC_MAX_BYTES = 4_000_000;   // AGENTS.md is ~125 KB today; the cap truncates silently, so leave headroom
 export const SKILLS_MAX_CONTEXT_TOKENS = 16_000;  // Compact summaries keep the catalog useful without reserving a huge prompt budget.
 
+export const SANDBOX_NETWORK_ACCESS = false;           // Codex workspace-write network access for the front door: off
+/** OpenAI's bundled plugins that drive the desktop or a browser; pinned off by manageConfigToml. */
+export const VENDOR_ACTUATOR_PLUGINS = ["computer-use@openai-bundled", "unified-computer-use@openai-bundled", "browser@openai-bundled"] as const;
+const VENDOR_ACTUATOR_CLIENT = "SkyComputerUseClient";
 const MANAGED_BEGIN = "# ── LIFEOS-MANAGED (LIFEOS/CODEX/Mount.ts) — do not hand-edit ──────────────";
 const MANAGED_END = "# ── end LIFEOS-MANAGED ───────────────────────────────────────────────────────";
 
@@ -68,14 +73,39 @@ function isRealDir(p: string): boolean { try { const s = lstatSync(p); return s.
 function linkTarget(p: string): string | null { try { return readlinkSync(p); } catch { return null; } }
 function exists(p: string): boolean { try { lstatSync(p); return true; } catch { return false; } }
 
+// Windows refuses a symlink without Developer Mode or elevation, but any user may make a directory junction, and every
+// top-level mount link points at a directory. A junction reads back in the kernel's spelling (a \\?\ prefix, a trailing
+// separator, any case), so its target is compared in that form. public issue #3247, @chris-wickes
+
+/** The link type symlinkSync is given: a junction on Windows, the default symlink elsewhere. */
+export function linkTypeFor(platform: string = process.platform): "junction" | undefined {
+  return platform === "win32" ? "junction" : undefined;
+}
+
+/** Whether a link read back as `actual` points at `want`. Exact everywhere but Windows, which spells junction targets its own way. */
+export function sameLinkTarget(actual: string | null, want: string, platform: string = process.platform): boolean {
+  if (actual === null) return false;
+  if (platform !== "win32") return actual === want;
+  const norm = (p: string) => p.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "").replaceAll("/", "\\").toLowerCase();
+  return norm(actual) === norm(want);
+}
+
+function removeLink(path: string): void {
+  try { unlinkSync(path); } catch (e) {
+    // Windows removes a junction as a directory entry, never its target's contents.
+    if (process.platform !== "win32") throw e;
+    rmdirSync(path);
+  }
+}
+
 function ensureLink(ctx: Ctx, changes: Change[], step: Step, path: string, target: string): void {
-  if (isSymlink(path) && linkTarget(path) === target) return;
+  if (isSymlink(path) && sameLinkTarget(linkTarget(path), target)) return;
   if (isRealDir(path)) { changes.push({ step, what: "blocked", detail: `${path} is a real directory; the retire step must move it first` }); return; }
   changes.push({ step, what: exists(path) ? "relink" : "link", detail: `${path} → ${target}` });
   if (ctx.check) return;
-  if (exists(path)) unlinkSync(path);
-  symlinkSync(target, path);
-  invariant(linkTarget(path) === target, `symlink ${path} did not land on ${target}`);
+  if (exists(path)) removeLink(path);
+  symlinkSync(target, path, linkTypeFor());
+  invariant(sameLinkTarget(linkTarget(path), target), `symlink ${path} did not land on ${target}`);
 }
 
 function moveInto(ctx: Ctx, changes: Change[], src: string, destDir: string, label: string): void {
@@ -176,10 +206,8 @@ export function installSkillNames(installRoot: string): string[] {
 /**
  * Runtime-data segments a skill may carry that are never part of the skill:
  * machine-bound, regenerated, never shipped (mirrors the `skill-runtime-data`
- * containment zone). They are left OUT of the Codex-facing view because
- * Codex's skill scanner has a traversal limit — one install's node_modules
- * alone pushed the walk past it (observed 2026-09-08: "skills scan reached
- * its traversal limit") — and because nothing in them is a skill file.
+ * containment zone). Omit them from the Codex-facing view so generated files and dependencies do not consume
+ * the skill scanner's traversal budget.
  */
 export const SKILL_RUNTIME_SEGMENTS = new Set(["node_modules", "profile-data", "state", "cache", ".playwright-cli", ".cache", ".sdk_bootstrap", ".git"]);
 
@@ -364,26 +392,118 @@ export function manageConfigToml(toml: string): { text: string; notes: string[] 
   const drop = lines.findIndex((l, i) => i < tableAt() && /^\s*model_instructions_file\s*=/.test(l));
   if (drop >= 0) { notes.push(`removed ${lines[drop].trim()} (it REPLACES Codex's base instructions; AGENTS.md now carries LifeOS on top of them)`); lines.splice(drop, 1); }
 
+  // Codex's desktop app registers a turn-end notify that runs OpenAI's computer-use client. That client is not part of
+  // this install (ISC-240), so the line goes; any other notify is the user's and stays.
+  // Decided on the parsed value, never on the text: only a notify whose executable is that client is removed, and the
+  // whole assignment goes with it, however many lines its array spans.
+  if (actuatorState(toml).vendorNotify) {
+    const at = lines.findIndex((l, i) => i < tableAt() && /^\s*notify\s*=/.test(l));
+    if (at >= 0) {
+      let end = -1, depth = 0;
+      scan: for (let i = at; i < lines.length; i++) {
+        for (const ch of lines[i]) {
+          if (ch === "[") depth++;
+          else if (ch === "]" && --depth <= 0) { end = i; break scan; }
+        }
+      }
+      // The walk reads no TOML strings or comments, so its answer is checked, never trusted: the lines go only when the
+      // file without them parses to the same document minus `notify`. Otherwise nothing is removed and stepConfig
+      // reports the notify as still there.
+      const attempt = end < 0 ? null : [...lines.slice(0, at), ...lines.slice(end + 1)];
+      if (attempt && sameWithout(lines.join("\n"), attempt.join("\n"), "notify")) {
+        notes.push("removed the turn-end notify that ran OpenAI's computer-use client");
+        lines = attempt;
+      }
+    }
+  }
+
   const pdmb = lines.findIndex((l, i) => i < tableAt() && /^\s*project_doc_max_bytes\s*=/.test(l));
   const pdmbLine = `project_doc_max_bytes = ${PROJECT_DOC_MAX_BYTES}`;
   if (pdmb >= 0) { if (lines[pdmb].trim() !== pdmbLine) { notes.push(`set ${pdmbLine}`); lines[pdmb] = pdmbLine; } }
   else { notes.push(`set ${pdmbLine}`); lines.splice(tableAt(), 0, pdmbLine, ""); }
 
-  // [skills] table: set max_context_tokens inside an existing table, else append a managed block
-  const skillsHdr = lines.findIndex((l) => /^\s*\[skills\]\s*$/.test(l));
-  const mctLine = `max_context_tokens = ${SKILLS_MAX_CONTEXT_TOKENS}`;
-  if (skillsHdr >= 0) {
-    let i = skillsHdr + 1, found = -1;
-    while (i < lines.length && !/^\s*\[/.test(lines[i])) { if (/^\s*max_context_tokens\s*=/.test(lines[i])) found = i; i++; }
-    if (found >= 0) { if (lines[found].trim() !== mctLine) { notes.push(`set skills.${mctLine}`); lines[found] = mctLine; } }
-    else { notes.push(`set skills.${mctLine}`); lines.splice(skillsHdr + 1, 0, mctLine); }
-  } else {
-    notes.push(`set skills.${mctLine}`);
+  // Tables we manage: set the key inside an existing table, else collect it for one managed block.
+  const missing: string[] = [];
+  const setInTable = (table: string, line: string, label: string) => {
+    const hdr = lines.findIndex((l) => l.trim() === `[${table}]`);
+    if (hdr < 0) { notes.push(`set ${label}`); missing.push(`[${table}]`, line); return; }
+    const key = line.split("=")[0].trim();
+    let i = hdr + 1, found = -1;
+    while (i < lines.length && !/^\s*\[/.test(lines[i])) { if (new RegExp(`^\\s*${key}\\s*=`).test(lines[i])) found = i; i++; }
+    if (found >= 0) { if (lines[found].trim() !== line) { notes.push(`set ${label}`); lines[found] = line; } }
+    else { notes.push(`set ${label}`); lines.splice(hdr + 1, 0, line); }
+  };
+  setInTable("skills", `max_context_tokens = ${SKILLS_MAX_CONTEXT_TOKENS}`, `skills.max_context_tokens = ${SKILLS_MAX_CONTEXT_TOKENS}`);
+  // Codex runs its own sandbox. Workspace network access is pinned off, the value Codex defaults to
+  // (verified: codex doctor reports "network sandbox restricted"), so a later Codex default or a
+  // hand edit cannot quietly open outbound access for the front door (injection-defense ISA ISC-9).
+  setInTable("sandbox_workspace_write", `network_access = ${SANDBOX_NETWORK_ACCESS}`, `sandbox_workspace_write.network_access = ${SANDBOX_NETWORK_ACCESS}`);
+  // One actuator (ISC-240; ComputerUse ISA F7): Interceptor's bridge is the only thing on the machine that turns a model's
+  // decision into input, so OpenAI's bundled computer-use and browser plugins are pinned off for every Codex session on
+  // this home. The desktop app writes them enabled; each mount sets them back. No other [plugins.*] key is touched.
+  for (const p of VENDOR_ACTUATOR_PLUGINS) setInTable(`plugins."${p}"`, "enabled = false", `plugins."${p}".enabled = false`);
+  if (missing.length) {
     while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
-    lines.push("", MANAGED_BEGIN, "[skills]", mctLine, MANAGED_END, "");
+    lines.push("", MANAGED_BEGIN);
+    for (const l of missing) { if (l.startsWith("[") && lines[lines.length - 1] !== MANAGED_BEGIN) lines.push(""); lines.push(l); }
+    lines.push(MANAGED_END, "");
   }
   const text = lines.join("\n");
   return { text, notes: text === toml ? [] : notes };
+}
+
+/**
+ * What the config actually says about the vendor actuators, read from the parsed TOML so no spelling of a table or key
+ * can hide it: the plugins of VENDOR_ACTUATOR_PLUGINS that are enabled, and whether the top-level notify runs OpenAI's
+ * computer-use client. `parses` is false for text TOML rejects (an empty file parses).
+ */
+export function actuatorState(toml: string): { parses: boolean; enabled: string[]; vendorNotify: boolean } {
+  let doc: { plugins?: Record<string, { enabled?: unknown }>; notify?: unknown };
+  try { doc = Bun.TOML.parse(toml) as typeof doc; } catch { return { parses: false, enabled: [], vendorNotify: false }; }
+  const enabled = VENDOR_ACTUATOR_PLUGINS.filter((p) => doc.plugins?.[p]?.enabled === true);
+  const exe = Array.isArray(doc.notify) && typeof doc.notify[0] === "string" ? doc.notify[0] : "";
+  // The default macOS volume ignores case, so a differently cased path runs the same client.
+  return { parses: true, enabled, vendorNotify: (exe.split("/").pop() ?? "").toLowerCase() === VENDOR_ACTUATOR_CLIENT.toLowerCase() };
+}
+
+type Toml = Record<string, unknown>;
+const parseToml = (s: string): Toml | null => { try { return Bun.TOML.parse(s) as Toml; } catch { return null; } };
+
+/** True when `after` parses to exactly `before`'s document with one top-level key gone. */
+function sameWithout(before: string, after: string, key: string): boolean {
+  const a = parseToml(before), b = parseToml(after);
+  if (!a || !b) return false;
+  delete a[key];
+  return Bun.deepEquals(a, b);
+}
+
+/**
+ * The managed edit is line-based, and a line edit can be fooled by text that only looks like a key or a table (a
+ * multi-line string, a bracket in a comment). So the result is held to one rule read from the parsed documents: nothing
+ * differs between `before` and `after` except the keys this mount owns, and `notify` is either untouched or, when it
+ * ran the vendor client, gone. An edit that fails the rule is never written (ISC-240).
+ */
+export function managedEditIsClean(before: string, after: string): boolean {
+  const a = parseToml(before), b = parseToml(after);
+  if (!a || !b) return false;
+  const notifyKept = Bun.deepEquals(a.notify, b.notify);
+  if (!notifyKept && !(actuatorState(before).vendorNotify && b.notify === undefined)) return false;
+  const strip = (d: Toml): Toml => {
+    const table = (t: unknown): Toml | null => (t && typeof t === "object" && !Array.isArray(t) ? (t as Toml) : null);
+    const drop = (holder: Toml, name: string, key: string) => {
+      const t = table(holder[name]);
+      if (!t) return;
+      delete t[key];
+      if (!Object.keys(t).length) delete holder[name];
+    };
+    delete d.model_instructions_file; delete d.project_doc_max_bytes; delete d.notify;
+    drop(d, "skills", "max_context_tokens");
+    drop(d, "sandbox_workspace_write", "network_access");
+    const plugins = table(d.plugins);
+    if (plugins) { for (const p of VENDOR_ACTUATOR_PLUGINS) drop(plugins, p, "enabled"); if (!Object.keys(plugins).length) delete d.plugins; }
+    return d;
+  };
+  return Bun.deepEquals(strip(a), strip(b));
 }
 
 export function hooksStateBlock(toml: string): string {
@@ -394,7 +514,22 @@ export function stepConfig(ctx: Ctx, changes: Change[]): void {
   const path = join(ctx.codexHome, "config.toml");
   const current = existsSync(path) ? readFileSync(path, "utf8") : "";
   const { text, notes } = manageConfigToml(current);
-  if (text === current) return;
+  // The line edit handles the shapes Codex writes. Whatever it produced is then read back as TOML: an edit that would
+  // leave the file unparseable is never written, and a plugin or notify still live after it is reported as drift on
+  // every run, so a spelling the edit cannot reach never reads as clean (ISC-240).
+  const before = actuatorState(current);
+  if (!before.parses) {
+    changes.push({ step: "config", what: "actuator", detail: `config.toml does not parse, so it is left as it is and the vendor actuator state cannot be read: ${path}` });
+    return;
+  }
+  // Refused edits fall back to the file as it stands, so what is reported below is what is on disk.
+  const clean = text === current || managedEditIsClean(current, text);
+  if (!clean) changes.push({ step: "config", what: "actuator", detail: `refused: the managed edit would change something outside its own keys; ${path} left as it was` });
+  const result = clean ? text : current;
+  const after = actuatorState(result);
+  for (const p of after.enabled) changes.push({ step: "config", what: "actuator", detail: `plugins."${p}" is still enabled after the managed edit; disable it by hand in ${path}` });
+  if (after.vendorNotify) changes.push({ step: "config", what: "actuator", detail: `the turn-end notify still runs OpenAI's computer-use client; remove it by hand in ${path}` });
+  if (result === current) return;
   for (const n of notes) changes.push({ step: "config", what: "config", detail: n });
   if (ctx.check) return;
   invariant(hooksStateBlock(text) === hooksStateBlock(current), "config edit would alter [hooks.state] trust — refusing");
@@ -417,8 +552,15 @@ export function shellWord(s: string): string {
   return /^[A-Za-z0-9_\/.,:+@%=-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`;
 }
 
-export function renderHooksJson(installRoot: string, bun = bunPath()): string {
-  const bridge = join(installRoot, "LIFEOS", "CODEX", "Bridge.ts");
+/**
+ * On Windows both paths are written with forward slashes: a backslash path would be single-quoted, and only sh reads
+ * single quotes, while a bare forward-slash path runs under cmd, PowerShell, sh and a plain argv split alike.
+ * public issue #3247, @chris-wickes
+ */
+export function renderHooksJson(installRoot: string, bun = bunPath(), platform: string = process.platform): string {
+  const slash = (p: string) => (platform === "win32" ? p.replaceAll("\\", "/") : p);
+  const bridge = slash(join(installRoot, "LIFEOS", "CODEX", "Bridge.ts"));
+  bun = slash(bun);
   const hooks: Record<string, unknown[]> = {};
   for (const ev of CODEX_EVENTS as readonly CodexEvent[]) {
     hooks[ev] = [{ hooks: [{ type: "command", command: `${shellWord(bun)} ${shellWord(bridge)} ${ev}`, timeout: EVENT_BUDGET_S[ev], statusMessage: `LifeOS ${ev}` }] }];
@@ -435,10 +577,13 @@ export function stepHooks(ctx: Ctx, changes: Change[]): void {
   if (!ctx.check) writeFileSync(path, text);
 }
 
-export function stepState(ctx: Ctx, changes: Change[]): void {
+export function stepState(ctx: Ctx, changes: Change[], platform: string = process.platform): void {
   const dir = ctx.stateDir;
   if (!existsSync(dir)) { changes.push({ step: "state", what: "mkdir", detail: `${dir} (0700)` }); if (!ctx.check) mkdirSync(dir, { recursive: true, mode: 0o700 }); }
   if (!existsSync(dir)) return;
+  // Windows has no POSIX mode bits (stat reports 666 whatever chmod did), so the 0700/0600 checks could never pass there.
+  // public issue #3247, @chris-wickes
+  if (!hasPosixModes(platform)) return;
   const mode = statSync(dir).mode & 0o777;
   if (mode !== 0o700) { changes.push({ step: "state", what: "chmod", detail: `${dir} ${mode.toString(8)} → 700` }); if (!ctx.check) chmodSync(dir, 0o700); }
   for (const f of readdirSync(dir)) {
@@ -528,7 +673,7 @@ export function run(opts: { check: boolean; only?: Step; installRoot?: string; c
     check: opts.check,
     date: opts.date ?? localDate(),
   };
-  invariant(existsSync(join(ctx.installRoot, "LIFEOS", "LIFEOS_SYSTEM_PROMPT.md")), `not a LifeOS install root: ${ctx.installRoot}`);
+  invariant(existsSync(join(ctx.installRoot, "LIFEOS", "CONSTITUTION.md")), `not a LifeOS install root: ${ctx.installRoot}`);
   invariant(existsSync(ctx.codexHome), `CODEX_HOME does not exist: ${ctx.codexHome}`);
   const changes: Change[] = [];
   const steps: Record<Step, (c: Ctx, ch: Change[]) => void> = {
@@ -540,18 +685,28 @@ export function run(opts: { check: boolean; only?: Step; installRoot?: string; c
   return changes;
 }
 
-if (import.meta.main) {
-  const args = process.argv.slice(2);
-  const check = args.includes("--check");
-  const quiet = args.includes("--quiet");
+const ONLY_STEPS = ["retire", "links", "skills", "agents", "config", "hooks", "state", "catalog", "live", "retired"];
+
+/**
+ * The command line, or why it is refused. Anything that is not one of the flags is refused, so a word like `status`
+ * can never fall through to the default sync and apply the mount (public issue #2832, @pana-ce).
+ */
+export function parseMountArgs(args: string[]): { check: boolean; quiet: boolean; only?: Step } | { error: string } {
   const onlyIdx = args.indexOf("--only");
-  const only = onlyIdx >= 0 ? (args[onlyIdx + 1] as Step) : undefined;
-  if (only && !["retire", "links", "skills", "agents", "config", "hooks", "state", "catalog", "live", "retired"].includes(only)) {
-    process.stderr.write(`unknown --only step: ${only}\n`); process.exit(2);
-  }
+  const only = onlyIdx >= 0 ? args[onlyIdx + 1] : undefined;
+  if (onlyIdx >= 0 && (!only || !ONLY_STEPS.includes(only))) return { error: `unknown --only step: ${only}` };
+  const stray = args.filter((a, i) => !["--check", "--sync", "--quiet", "--only"].includes(a) && !(onlyIdx >= 0 && i === onlyIdx + 1));
+  if (stray.length) return { error: `unknown argument: ${stray.join(" ")} (use --check to report drift without changing anything)` };
+  return { check: args.includes("--check"), quiet: args.includes("--quiet"), only: only as Step | undefined };
+}
+
+if (import.meta.main) {
+  const parsed = parseMountArgs(process.argv.slice(2));
+  if ("error" in parsed) { process.stderr.write(`${parsed.error}\n`); process.exit(2); }
+  const { check, quiet, only } = parsed;
   let changes: Change[];
   try { changes = run({ check, only }); } catch (e) { process.stderr.write(`Mount: ${String(e)}\n`); process.exit(2); }
-  const blocked = changes.filter((c) => ["blocked", "probe-failed", "not-listed", "duplicate", "missing-summary", "description-mismatch", "context-mismatch", "traversal-limit", "no-live-session", "no-telemetry", "missing-import", "copy-remains", "incomplete"].includes(c.what));
+  const blocked = changes.filter((c) => ["actuator", "blocked", "probe-failed", "not-listed", "duplicate", "missing-summary", "description-mismatch", "context-mismatch", "traversal-limit", "no-live-session", "no-telemetry", "missing-import", "copy-remains", "incomplete"].includes(c.what));
   if (!quiet) {
     if (!changes.length) process.stdout.write(`Codex mirror: converged (${check ? "check" : "sync"}, ${only ?? "all steps"})\n`);
     for (const c of changes) process.stdout.write(`${check ? "DRIFT" : "APPLIED"} [${c.step}] ${c.what}: ${c.detail}\n`);

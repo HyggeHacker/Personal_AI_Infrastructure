@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.6
  * XaiZdr.ts — does xAI still keep what we send it? One live test, one state file.
  *
  * The Grok route's data-class ceiling is PUBLIC unless this file says, recently, that
@@ -21,6 +21,7 @@
  * which Vigil texts to the principal.
  */
 
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CROSS_VENDOR } from "./models";
@@ -128,9 +129,9 @@ function xaiKey(): string {
 
 async function alertFlipOff(next: ZdrState): Promise<void> {
   try {
-    // The event writer: STATVS writeEvent, else Vigil's throwing emit on an install without STATVS (that fallback goes in
-    // migration p3). The variable keeps its name: ShadowRelease's OPTIONAL_IMPORT_SITES guards it.
-    const vigilEmitPath = [join(import.meta.dir, "../STATVS/lib/event.ts"), join(import.meta.dir, "../VIGIL/Emit.ts")].find((p) => existsSync(p)) ?? "";
+    // The event writer: Replay writeEvent, else Vigil's throwing emit on an install without Replay (that fallback goes in
+    // migration p3). The variable keeps its name so the guarded optional import stays recognizable.
+    const vigilEmitPath = [join(import.meta.dir, "../REPLAY/lib/event.ts"), join(import.meta.dir, "../VIGIL/Emit.ts")].find((p) => existsSync(p)) ?? "";
     if (!existsSync(vigilEmitPath)) return;
     const mod = await import(vigilEmitPath);
     const event = {

@@ -2,13 +2,13 @@
 last_updated: 2026-10-24
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.0.0
+version: 1.0.0.0
 generator: LIFEOS/TOOLS/Services.ts (run `bun Services.ts doc` to regenerate the table)
 ---
 
 # LifeOS Background Services
 
-> **The legacy launchd services LifeOS runs on the Mac — what each is, how often it fires, and how to install it. `LIFEOS/TOOLS/Services.ts` controls them.** The one list of everything LifeOS runs on a clock is the Workflows inventory (`bun LIFEOS/WORKFLOWS/Workflows.ts summary`, Pulse `/workflows`), which reconciles declared, installed and ran. New timed work is a Workflow definition in `LIFEOS/USER/WORKFLOWS/`, never a new plist here; the services below are legacy runtimes being migrated. Before this doc, the install story was scattered across a dozen `Install*.ts` scripts, Pulse `manage.sh` files, and hand-installed launchd jobs, with nothing that listed what was actually running. This is the fix for the legacy set.
+> **The launchd services available to LifeOS on macOS — what each is, how often it fires, and how to install it. `LIFEOS/TOOLS/Services.ts` controls them.** The one list of everything LifeOS runs on a clock is the Workflows inventory (`bun LIFEOS/WORKFLOWS/Workflows.ts summary`, Pulse `/workflows`), which reconciles declared, installed and ran. New timed work is a Workflow definition in `LIFEOS/USER/WORKFLOWS/`, never a new plist here; the services below are legacy runtimes being migrated. Before this doc, the install story was scattered across a dozen `Install*.ts` scripts, Pulse `manage.sh` files, and hand-installed launchd jobs, with nothing that listed what was actually running. This is the fix for the legacy set.
 
 ## The one-shot
 
@@ -16,11 +16,11 @@ generator: LIFEOS/TOOLS/Services.ts (run `bun Services.ts doc` to regenerate the
 bun ~/.claude/LIFEOS/TOOLS/Services.ts status              # what's running vs installed vs available
 bun ~/.claude/LIFEOS/TOOLS/Services.ts install --all --yes # stand up every service (macOS)
 bun ~/.claude/LIFEOS/TOOLS/Services.ts install --only conveyor-watcher,vigil --yes
-bun ~/.claude/LIFEOS/TOOLS/Services.ts uninstall --only conveyor-watcher
+bun ~/.claude/LIFEOS/TOOLS/Services.ts uninstall --only conveyor-watcher --yes
 bun ~/.claude/LIFEOS/TOOLS/Services.ts doc                 # regenerate the table below
 ```
 
-`status` and `doc` are **read-only** (safe anytime). `install`/`uninstall` call `launchctl` — a privileged step, so the human (or the installing AI, with permission) runs them; `install` without `--yes` is a dry preview. Core services install by default; opt-in ones need `--all` or `--only`.
+`status` and `doc` are **read-only** (safe anytime). `install`/`uninstall` call `launchctl` — a privileged step, so the human (or the installing AI, with permission) runs them; `install` and `uninstall` without `--yes` are dry previews that change nothing (public issue #2423, @jacobo-ortiz). Core services install by default; opt-in ones need `--all` or `--only`.
 
 ## How it works
 
@@ -28,13 +28,14 @@ bun ~/.claude/LIFEOS/TOOLS/Services.ts doc                 # regenerate the tabl
 
 ## Categories
 
-- **pulse** — the Life Dashboard and its rendering jobs (core, default-on).
+- **pulse** — the dashboard, menu bar and optional rendering jobs.
 - **capture** — services that pull signal into LifeOS (the Conveyor watcher and runner, the Vigil tick).
 - **sweep** — periodic scans that create work/ideas (commitments, lifelog idea sweep).
 - **maintenance** — housekeeping (the interview due-check).
+- **sync** — refreshes local data from other systems.
+- **sidecar** — a third-party service that runs beside LifeOS under its own vendor label. It is listed, never launched by LifeOS.
 
-The scheduled jobs that used to sit in these categories (Conduit capture, the iMessage reader, derived-file sync, health sync, work sweep, blog discovery, synthesis, model sync, codex update, usage aggregation, the Socrates and Achilles ticks and the rest) moved into Workflows on 2026-10-22; `bun LIFEOS/WORKFLOWS/Workflows.ts list` shows them.
-- **sidecar** — a second front door that runs beside LifeOS under its own label (the Hermes gateway, `ai.hermes.gateway`). Listed only while a Hermes home exists, so it has no row in the table below on an install that never mounted Hermes.
+Use `Services.ts status` to distinguish installed and running services. Where a matching workflow definition owns the schedule, check `bun LIFEOS/WORKFLOWS/Workflows.ts list`. The `replaced-live` integrity section checks all loaded labels and user and system launchd plists for retired tools. For running processes it checks the executable and any script an interpreter runs. Opening a retired tool's source in an editor does not count as running it. A retired service row blocks verification and cannot establish ownership. Jobs with `com.lifeos.*` labels or programs inside the install need a current service, active workflow or reasoned `runner-allow.json` entry. Other jobs, including Apple and per-launch application labels, appear as information unless they match a retired token.
 
 ## The services (generated from live plists)
 
@@ -44,19 +45,38 @@ The scheduled jobs that used to sit in these categories (Conduit capture, the iM
 |---------|----------|---------|--------|---------|---------|
 | **Pulse (dashboard server)** `com.lifeos.pulse` | pulse | at load | core | The Life Dashboard HTTP server on :31337 — Pulse, the visible surface onto LifeOS. | `bash ~/.claude/LIFEOS/PULSE/manage.sh install` |
 | **Pulse menu-bar app** `com.lifeos.pulse-menubar` | pulse | at load | core | macOS menu-bar app for Pulse — quick status + open the dashboard. | `bash ~/.claude/LIFEOS/PULSE/MenuBar/install.sh` |
-| **Herdr web bridge** `com.lifeos.herdr-bridge` | pulse | — | yes | Phone-browser view and control of herdr agent panes, on loopback behind tailnet-only Tailscale serve, refusing any caller but the principal's Tailscale login. | `bun ~/.claude/LIFEOS/PULSE/HerdrBridge/manage.ts install` |
+| **Pulse deriver** `com.lifeos.deriver` | pulse | daily/scheduled | yes | Once a day, LearningPatternSynthesis --hypothesize turns the learning record into hypotheses (nightly; the Data-Plane pages it once rebuilt were retired 2026-10-14). | `bash ~/.claude/LIFEOS/PULSE/manage-deriver.sh install` |
+| **Conduit (sensory capture)** `com.lifeos.conduit` | capture | — | yes | Local current-state capture — feeds memory + TELOS current state. | `bun ~/.claude/LIFEOS/PULSE/Conduit/InstallConduit.ts` |
+| **Conduit insight builder** `com.lifeos.conduit.insight` | capture | — | yes | Builds insights from Conduit's captured signal. | `bun ~/.claude/LIFEOS/PULSE/Conduit/InstallConduitInsight.ts` |
+| **Cortex distill (daily ideas digest)** `com.lifeos.distill` | maintenance | — | yes | Weekly harvest of the Knowledge Archive into a routed digest — content ideas, upgrades, archive health. | manual plist (no shipped installer yet; public issue #2248, @mj-deving) — it runs bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts run --headless |
 | **Conveyor inbox watcher** `com.lifeos.conveyor-watcher` | capture | at load | yes | Watches ~/Recordings/Inbox and registers dropped recordings in the content-pipeline ledger (Conveyor P1). | `bun ~/.claude/LIFEOS/TOOLS/InstallConveyorWatcher.ts` |
 | **Conveyor stage engine** `com.lifeos.conveyor-runner` | capture | at load | yes | Advances claimable INBOX items to PREP via transcription, lease-guarded, one item per tick (Conveyor P2 stage 1). | `bun ~/.claude/LIFEOS/TOOLS/InstallConveyorRunner.ts` |
+| **Work sweep** `com.lifeos.worksweep` | sweep | every 1h | yes | Hourly work capture — untracked sessions, stale items, project checks, TELOS-goal derivation. | `bun ~/.claude/LIFEOS/TOOLS/InstallWorkSweep.ts` |
+| **Atlas asset-graph sync** `com.lifeos.atlas` | sync | — | yes | Reconciles the Atlas asset graph — 15-min tick (hourly full sync) + event-hint targeted syncs via WatchPaths. | `bun ~/.claude/LIFEOS/CENSUS/estate/InstallAtlas.ts` |
+| **People (contacts sync)** `com.lifeos.people` | sync | every 1h | core | Hourly, headless: runs the People sources in order — Apple Contacts, Gmail, calendar, Stripe, the newsletter — then rebuilds the one people store. Each source is isolated; a failure is recorded, never swallowed. Never writes the business projection: the tick module has no import path to the boundary. Doctrine: LIFEOS/DOCUMENTATION/People/PeopleSystem.md. The row collapses without it. | `bun ~/.claude/LIFEOS/PEOPLE/InstallPeople.ts` |
+| **Derived-file sync** `com.lifeos.derivedsync` | sync | on file-change | yes | Regenerates PRINCIPAL_TELOS, LIFEOS_STATE and the deny hashes when a USER source file changes. macOS: the derivedsync Workflow polls every 5 minutes (DeployComponents installs it; this row then hides, and InstallDerivedSync refuses the launchd file watch beside it). Linux: a systemd path unit. | `bun ~/.claude/LIFEOS/TOOLS/InstallDerivedSync.ts` |
+| **Shipping velocity sync** `com.lifeos.velocity` | sync | every 1h | yes | Nightly 03:30 (and once at load): recounts commits-to-main across every configured repo into MEMORY/STATE/velocity.json for the Pulse /velocity tab. | `bun ~/.claude/LIFEOS/TOOLS/InstallVelocitySync.ts` |
+| **Health sync** `com.lifeos.healthsync` | sync | every 1h | yes | Syncs health data into CURRENT_STATE. | `bun ~/.claude/LIFEOS/TOOLS/InstallHealthSync.ts` |
 | **Interview due-check** `com.lifeos.interviewdue` | maintenance | daily/scheduled | yes | Daily 07:10: rebuilds state-evidence, freshness, and interview-due caches feeding the statusline interview chip. Caches only — never claims files. | `bun ~/.claude/LIFEOS/TOOLS/InstallInterviewDue.ts` |
+| **Model sync (lineup + prices)** `com.lifeos.modelsync` | maintenance | daily/scheduled | core | Daily 05:10, headless: pulls the Claude lineup and price table from Anthropic's public docs (no key), bumps models.ts CURRENT forward, regenerates model-pricing.json, re-probes the carrier fact when >25d old. Nothing model-shaped is hand-edited. | `bun ~/.claude/LIFEOS/TOOLS/InstallModelSync.ts` |
+| **Codex update** `com.lifeos.codexupdate` | maintenance | daily/scheduled | yes | Keeps the Codex mirror / update state current. | `bun ~/.claude/LIFEOS/TOOLS/InstallCodexUpdate.ts` |
 | **Lifelog idea sweep** `com.lifeos.lifelogideasweep` | sweep | daily/scheduled | yes | Reads yesterday's wearable recordings for blog-worthy ideas — marked ones verbatim, unmarked ones as pointers — and emails them over. The unmarked pass sends the day's transcript, bystanders' speech included, to a model provider, so it is opt-in and off by default: "ideaSweepModelPass": true in USER/CONFIG/lifelog.json. | `bun ~/.claude/LIFEOS/TOOLS/InstallLifelogIdeaSweep.ts` |
-| **Commitment sweep** `com.lifeos.commitmentsweep` | sweep | daily/scheduled | yes | Sweeps commitments/reminders on a cadence. | `bun ~/.claude/LIFEOS/TOOLS/InstallCommitmentSweep.ts` |
-| **Vigil monitor tick** `com.lifeos.vigil` | capture | — | yes | Collects LifeOS monitoring events every five minutes and routes them under the Vigil interruption policy. (maintainer-side; not in the public release payload). | maintainer-side installer (not in the payload) |
+| **Commitment sweep** `com.lifeos.commitmentsweep` | sweep | daily/scheduled | yes | Sweeps open Type:commitment issues on a cadence. | `bun ~/.claude/LIFEOS/TOOLS/InstallCommitmentSweep.ts` |
+| **Coach review (DA self-improvement)** `com.lifeos.coach` | maintenance | daily/scheduled | yes | Reviews corrections and feedback on a schedule and queues improvement proposals in Pulse. | `bun ~/.claude/LIFEOS/TOOLS/InstallCoach.ts` |
+| **Socrates standing-question tick** `com.lifeos.socrates` | maintenance | — | yes | Hourly, headless: runs the due Socrates adapters, applies three-valued answers (pass/fail/unknown), routes persisting findings to Achilles + the work repo, exports the redacted Pulse snapshot. | `bun ~/.claude/LIFEOS/SOCRATES/InstallSocrates.ts` |
+| **Usage aggregator** `com.lifeos.usage-aggregator` | maintenance | daily/scheduled | yes | Aggregates usage/cost telemetry for Pulse. | `bun ~/.claude/LIFEOS/TOOLS/InstallUsageAggregator.ts` |
+| **Messages reader (iMessage inbox)** `com.lifeos.messages` | capture | — | yes | Every 5 min, headless: the compiled lifeos-messages binary (the only process with Full Disk Access) copies new inbound iMessages from chat.db, read-only, into a private 0600 inbox the 10-minute heartbeat reads. Counts-only row per run in messages-reader.jsonl. | `bun ~/.claude/LIFEOS/TOOLS/InstallMessagesSync.ts` |
+| **Orphan reaper (leaked dev servers)** `com.lifeos.orphanreaper` | sweep | every 15m | yes | Every 15 min, headless: kills dev servers (vitepress/vite/astro/next/wrangler/workerd/`bun run dev`) re-parented to launchd with no terminal and older than ten minutes — what a dead session leaves behind. One JSONL row per kill in orphan-reaper.jsonl. | `bun ~/.claude/LIFEOS/TOOLS/InstallOrphanReaper.ts` |
+| **PegWatch (CPU/GPU peg detector)** `com.lifeos.pegwatch` | sweep | every 16m | yes | Every 16 min: detects pegged CPU/GPU and short memory, attributes a likely cause from the process table, surfaces a recommendation via silent Pulse banner + pegwatch.jsonl. | `bun ~/.claude/LIFEOS/TOOLS/InstallPegWatch.ts` |
+| **Bunker app monitor** `com.lifeos.bunkermonitor` | sweep | every 15m | yes | Re-runs each Bunker app’s ISA Test Strategy probes every 15 minutes and emails on status changes. | `bun ~/.claude/LIFEOS/TOOLS/InstallBunkerMonitor.ts` |
 
 _Per-install private services are defined in `LIFEOS/USER/CONFIG/services.json` and are not listed here._
 
+_On macOS a service whose work has a same-named definition in `LIFEOS/USER/WORKFLOWS` (`com.lifeos.<x>` → `<x>.workflow.yaml`) runs as that workflow instead; `Services.ts status` and `install` then skip it._
+
 ## Fresh install
 
-The LifeOS install skill (`skills/LifeOS/`, `DeployComponents.ts`) stands up the core set during Setup. `Services.ts install --all` is the complete-coverage path: point a fresh macOS install at it and every service comes up, opt-ins included. `DeployComponents.ts` reads its service list from the `Services.ts` registry rather than keeping its own copy, and skips entries whose install is a `#` note (no runnable installer). On Linux, each `Install*.ts` script materializes a systemd --user unit instead of a launchd plist; launchd-only services (the menu-bar app, the deriver) report missing there.
+The LifeOS install skill (`skills/LifeOS/`, `DeployComponents.ts`) stands up the core set during Setup. `Services.ts install --all` is the complete-coverage path: point a fresh macOS install at it and every service comes up, opt-ins included (on a Mac without the Xcode Command Line Tools, the menu-bar app is skipped and reported). `DeployComponents.ts` reads its service list from the `Services.ts` registry rather than keeping its own copy, and skips entries whose install is a `#` note (no runnable installer). On Linux, each `Install*.ts` script materializes a systemd --user unit instead of a launchd plist; the menu-bar app has no installer on Linux (its row lists `platforms: ["darwin"]`), so `install` reports it unavailable there instead of running it; launchd-only services (the deriver) report missing there. A row with no `platforms` list means macOS and Linux only. On Windows, Pulse is the one service with an installer: its row lists `win32` and installs through `LIFEOS/PULSE/manage.ps1 install`, which registers a per-user logon task and starts Pulse; every other row is reported unavailable on Windows rather than failing the install (public discussion #2994).
 
 ## Examples
 
@@ -78,7 +98,7 @@ Because the next `status` reads the live plist again — not a hand-kept note �
 
 ### When a preview is the point
 
-`install` and `uninstall` touch `launchctl`, so they are the privileged half of the tool. Running `install --all` *without* `--yes` installs nothing — it prints a dry preview of what would happen, which is the safe way to see the full opt-in set before committing. On a fresh Mac, `install --all --yes` is the opposite move: bring up every service, core and opt-in, in one pass. On Linux the installers write systemd --user units instead, and `status` reads those.
+`install` and `uninstall` touch `launchctl`, so they are the privileged half of the tool. Running `install --all` *without* `--yes` installs nothing — it prints a dry preview of what would happen, which is the safe way to see the full opt-in set before committing. On a fresh Mac, `install --all --yes` is the opposite move: bring up every service, core and opt-in, in one pass (the menu-bar app needs the Xcode Command Line Tools and is skipped without them). On Linux the installers write systemd --user units instead, and `status` reads those.
 
 ### How status stays honest
 

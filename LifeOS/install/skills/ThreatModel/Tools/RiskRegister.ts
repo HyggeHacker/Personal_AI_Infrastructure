@@ -11,13 +11,14 @@
  * No secret values are ever stored — credential references by env-var name only.
  */
 
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { homedir } from "node:os";
 // The TELOS life-risk register (LIFEOS/TOOLS ships with the runtime; this is the
 // upward link from an estate row to the constitution's `## Risks (RN)` section).
 import { readTelosRisks } from "../../../LIFEOS/TOOLS/TelosRisks";
 import { loadRegistry, openByRisk } from "../../../LIFEOS/TOOLS/Achilles";
+import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths";
 
 type Status = "open" | "mitigating" | "accepted" | "closed";
 const STATUSES: Status[] = ["open", "mitigating", "accepted", "closed"];
@@ -29,7 +30,7 @@ const STATUSES: Status[] = ["open", "mitigating", "accepted", "closed"];
  * scope on a legacy row reads as `personal`. The list is data, not code:
  * `scopes.json` in the data dir (`{ "scopes": ["personal", "acme"] }`), so an
  * operator scopes rows to their own entities; the shipped default is
- * `["personal", "business"]` (in-family audit, round 11, 7.52.0 cut).
+ * `["personal", "business"]`.
  */
 export type Scope = string;
 export const DEFAULT_SCOPE: Scope = "personal";
@@ -111,7 +112,7 @@ export function scoreRisk(likelihood: number, impact: number): { score: number; 
 
 export function resolveDataDir(): string {
   const dir = resolve(
-    process.env.THREATMODEL_DATA_DIR ?? join(homedir(), ".claude", "LIFEOS", "USER", "SECURITY", "THREATMODEL"),
+    process.env.THREATMODEL_DATA_DIR ?? join(getClaudeDir(), "LIFEOS", "USER", "SECURITY", "THREATMODEL"),
   );
   // Structural code/data separation: never allow the register inside a skill tree.
   const probe = existsSync(dir) ? realpathSync(dir) : dir;
@@ -215,7 +216,9 @@ function detail(r: Risk): string {
 /** Markdown view of a set of rows. `scope` narrows to one scope and labels the document for that entity. */
 export function renderMarkdown(store: Store, scope?: Scope): string {
   const rows = scope ? store.risks.filter((r) => scopeOf(r) === scope) : store.risks;
-  const open = rows.filter((r) => r.status !== "closed").sort((a, b) => b.score - a.score);
+  const open = rows.filter((r) => r.status === "open" || r.status === "mitigating").sort((a, b) => b.score - a.score);
+  // Accepted risks always get their own section, even when empty, so the register always shows what has been accepted.
+  const accepted = rows.filter((r) => r.status === "accepted").sort((a, b) => b.score - a.score);
   const closed = rows.filter((r) => r.status === "closed").sort((a, b) => b.updated.localeCompare(a.updated));
   const row = (r: Risk) =>
     `| ${r.id} | ${r.level} | ${r.score} | ${r.status} | ${scopeOf(r)} | ${r.telos_ref || "—"} | ${r.title} | ${r.assets.join(", ")} | ${r.data_classes.join(", ")} | ${r.owner || "—"} | ${r.review_by || "—"} |`;
@@ -230,6 +233,11 @@ export function renderMarkdown(store: Store, scope?: Scope): string {
     header,
     ...open.map(row),
     ``,
+    `## Accepted (${accepted.length})`,
+    ``,
+    accepted.length ? header : `_No accepted risks._`,
+    ...accepted.map(row),
+    ``,
     `## Closed (${closed.length})`,
     ``,
     header,
@@ -237,7 +245,7 @@ export function renderMarkdown(store: Store, scope?: Scope): string {
     ``,
     `## Detail`,
     ``,
-    ...open.map((r) => "```\n" + detail(r) + "\n```\n"),
+    ...[...open, ...accepted].map((r) => "```\n" + detail(r) + "\n```\n"),
   ].join("\n");
 }
 
@@ -245,6 +253,23 @@ function exportMarkdown(dir: string, store: Store): string {
   const p = join(dir, "RiskRegister.md");
   writeFileSync(p, renderMarkdown(store));
   return p;
+}
+
+const COMMIT_OWN = join(import.meta.dir, "..", "..", "..", "LIFEOS", "TOOLS", "CommitOwn.ts");
+
+/**
+ * The writer commits what it wrote (Cassandra ISA ISC-45): the store and its markdown view, through CommitOwn so
+ * only these two paths land and a peer's staged or unstaged work stays where it is. Outside a git repo it does
+ * nothing. A failed commit never undoes the write; it is said on stderr so the row is not silently left behind.
+ */
+function commitWrites(dir: string, what: string): void {
+  if (spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { stdio: "ignore" }).status !== 0) return;
+  const paths = [storePath(dir), join(dir, "RiskRegister.md")].filter((p) => existsSync(p));
+  if (!paths.length) return;
+  const r = spawnSync("bun", [COMMIT_OWN, "-m", `risk register: ${what}`, "--", ...paths], { cwd: dir, encoding: "utf8", timeout: 120_000 });
+  if (r.status !== 0 && r.status !== 3) {
+    console.error(`WARN: risk register written but not committed (CommitOwn exit ${r.status}): ${`${r.stderr ?? ""}${r.stdout ?? ""}`.trim().slice(0, 300)}`);
+  }
 }
 
 function parseScope(flags: Record<string, string[]>): Scope | undefined {
@@ -312,6 +337,7 @@ function main(): void {
       const store = loadStore(dir);
       saveStore(dir, store);
       exportMarkdown(dir, store);
+      commitWrites(dir, "init");
       console.log(`Initialized ${dir} (${store.risks.length} risks)`);
       break;
     }
@@ -357,6 +383,7 @@ function main(): void {
       store.risks.push(r);
       saveStore(dir, store);
       exportMarkdown(dir, store);
+      commitWrites(dir, `add ${r.id}`);
       console.log(asJson ? JSON.stringify(r, null, 2) : line(r));
       break;
     }
@@ -439,6 +466,7 @@ function main(): void {
       r.history.push({ ts: now(), event: `updated: ${changes.join(", ") || "no-op"}` });
       saveStore(dir, store);
       exportMarkdown(dir, store);
+      commitWrites(dir, `update ${r.id}`);
       console.log(asJson ? JSON.stringify(r, null, 2) : line(r));
       break;
     }
@@ -455,6 +483,7 @@ function main(): void {
       r.history.push({ ts: now(), event: `closed: ${reason}` });
       saveStore(dir, store);
       exportMarkdown(dir, store);
+      commitWrites(dir, `close ${r.id}`);
       console.log(line(r));
       break;
     }
@@ -488,6 +517,7 @@ function main(): void {
     case "export": {
       const store = loadStore(dir);
       console.log(`Wrote ${exportMarkdown(dir, store)}`);
+      commitWrites(dir, "export");
       break;
     }
     case "render": {

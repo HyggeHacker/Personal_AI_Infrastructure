@@ -71,7 +71,7 @@ Finding nested folders, and renaming to TitleCase:
 ```bash
 # Folders 3+ levels deep: under Intents/ they are an IntentLint error (nested-intent) and are flattened;
 # elsewhere (Templates/Primitives/) two levels is the target, not a rule, and they stay routed by their top-level Dir/
-find ~/.claude/skills/[SkillName]/ -type d -mindepth 2 -maxdepth 3
+fd --hidden --no-ignore --type d --min-depth 2 --max-depth 3 . ~/.claude/skills/[SkillName]/
 ```
 
 Renames follow `References/Conventions.md` § Naming (`create.md` becomes `Create.md`, `sync_repo.md` becomes `SyncRepo.md`), and a rename or a flatten updates every reference to the old path in the same edit.
@@ -87,7 +87,7 @@ Renames follow `References/Conventions.md` § Naming (`create.md` becomes `Creat
 
 | Legacy content | New home |
 |---|---|
-| `## Voice Notification`, notify curl, "Running the **X** intent…" line | Removed (the intent voice, `hooks/lib/intent-voice.ts` run from `hooks/EventLogger.hook.ts`, announces intents) |
+| `## Voice Notification`, notify curl, "Running the **X** intent…" line | Removed (nothing announces a skill or an intent aloud) |
 | `## Done looks like` / `## Done` / `## The Deliverable` | `## Ideal State` bullets |
 | What the numbered steps were for | `## Ideal State` outcomes; the steps themselves are cut |
 | "Step 1: read X first" where the deliverable depends on X | Ideal State bullet that X was read or produced first; `contract.requires` when X is a file |
@@ -129,7 +129,7 @@ workflows:
 ```yaml
 ---
 name: SkillName
-version: 1.0.0
+version: 1.0.0.0
 description: What the skill does. USE WHEN user mentions X OR user wants to Y. NOT FOR Z (OtherSkill).
 metadata:
   short-description: "What the skill does, in one plain sentence."

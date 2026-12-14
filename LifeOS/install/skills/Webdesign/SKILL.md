@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a required state unusable, visually incoherent, inaccessible, or absent from the rendered interface"
 metadata:
   short-description: "Design and implement web UI, prototypes, artboard variants, and design-system sync. Use Art for illustrations and HyperFrames for video."
-version: 1.3.3
+version: 1.0.3.10
 description: Designs and integrates web interfaces via DirectDesign (inline, Anthropic frontend-design philosophy, the default) or NativeDesign (/design artboards plus /design-sync design-system sync). USE WHEN web design, UI design, artboards, design variants, create prototype, design system, design sync, redesign site, mockup, landing page, dashboard design, design-to-code, frontend design, polish UI, design audit, brutalist/editorial/retro UI. NOT FOR illustrations/logos (Art), video (HyperFrames).
 license: Complete terms in LICENSE.txt
 ---
@@ -20,7 +20,7 @@ Design interfaces using DirectDesign for in-code work, or NativeDesign for artbo
 - Every design lands as working code (or a picked artboard implemented) in the host app's framework, diffed against its existing tokens and components; a full redesign happens only when the user asked for one, and replacing existing UI otherwise is flagged and confirmed first.
 - The result looks made for its subject and its host app, never like a generic AI page: a named register, none of the forbidden defaults in `References/FrontendDesignPhilosophy.md`.
 - The path fits the ask: DirectDesign for in-code work, NativeDesign for comparing looks or design-system sync, and an ambiguous ask gets both paths offered by name, never routed silently.
-- Nothing reaches the principal as a first draft (principal directive, 2026-09-17): before it is shown, the rendered result has an Interceptor capture and an ArtDirection critique that passed the bar, or a reported shortfall.
+- Nothing reaches the principal as a first draft: before it is shown, the rendered result has an Interceptor capture and an ArtDirection critique that passed the bar, or a reported shortfall.
 
 ## Intent Routing
 
@@ -54,9 +54,8 @@ Verification and the quality loop:
 
 - Browser evidence uses Interceptor's `verify` bundle, including all its isolation and safety requirements. An unavailable verifier leaves the result explicitly unverified.
 - Capture the rendered page with `Tools/VerifyDesign.ts` or `skills/Interceptor/Tools/Capture.sh`.
-- `Skill("ArtDirection")` runs a direction council before new or large work; then the cross-vendor critique panel (`skills/ArtDirection/Tools/Critique.ts`) scores the capture against the rubric and names defects, and this skill iterates on those defects until the bar or reports the shortfall.
+- The quality loop is `Skill("ArtDirection")`'s, run on the capture; this skill iterates on the defects it names.
 - A file handed over through Downloads goes through `skills/ArtDirection/Tools/Deliver.ts`, which refuses without a passing, fresh critique and a Proof receipt.
-- Record the principal's verdict with `skills/ArtDirection/Tools/Calibrate.ts`.
 - Public-site builds and launch completion also load `References/SiteLaunch.md`; component edits and standalone mockups do not require registration.
 
 ## Data & Config
@@ -67,6 +66,7 @@ User design preferences (color palette, typography, spacing grid, animation timi
 
 ## Gotchas
 
+The dated gotchas live in `References/CompleteGuide.md` § Gotchas, a `required` section in `Context.json` that every bundle loads.
 
 ## Examples
 

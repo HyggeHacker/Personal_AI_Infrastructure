@@ -32,7 +32,7 @@
  * Token is written to ~/.broadcast/credentials.json under `instagram`.
  */
 
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync, chmodSync } from 'fs';
 import { join } from 'path';
 import { getEnvPath } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { homedir } from 'os';
@@ -41,9 +41,8 @@ const SCOPES = 'instagram_business_basic,instagram_business_content_publish';
 const CREDS_PATH = join(homedir(), '.broadcast', 'credentials.json');
 
 function loadEnv(): Record<string, string> {
-  const envPath = process.env.LIFEOS_CONFIG_DIR
-    ? join(process.env.LIFEOS_CONFIG_DIR, '.env')
-    : getEnvPath();
+  // Canonical .env is the install's (Secrets.ts set writes it), never $LIFEOS_CONFIG_DIR/.env.
+  const envPath = getEnvPath();
   const out: Record<string, string> = {};
   if (!existsSync(envPath)) return out;
   for (const line of readFileSync(envPath, 'utf-8').split('\n')) {
@@ -72,9 +71,11 @@ function loadCreds(): Record<string, unknown> {
 
 function saveInstagram(instagram: { accessToken: string; igUserId: string; expiresAt: number }): void {
   const dir = join(homedir(), '.broadcast');
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const merged = { ...loadCreds(), instagram };
-  writeFileSync(CREDS_PATH, JSON.stringify(merged, null, 2));
+  writeFileSync(CREDS_PATH, JSON.stringify(merged, null, 2), { mode: 0o600 });
+  chmodSync(CREDS_PATH, 0o600);
+  chmodSync(dir, 0o700);
 }
 
 function getFlag(name: string): string | undefined {

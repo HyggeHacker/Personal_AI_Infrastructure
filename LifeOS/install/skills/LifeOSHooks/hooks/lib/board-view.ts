@@ -7,12 +7,14 @@
  * in a plain terminal (`toAnsi`), so a look can be checked before the module reloads.
  */
 
+import { blankLabelControls } from "./route-label";
+
 export interface Seg { text: string; color?: string; bg?: string; bold?: boolean; dim?: boolean; italic?: boolean }
 export type Row = Seg[];
 
 /**
- * Tokyo Night Storm, a public terminal palette and this mod's built-in colours. Vendors keep a hue of their
- * own from the same palette: orange for Anthropic, teal for OpenAI.
+ * Tokyo Night Storm, a public terminal palette and this mod's built-in colours. Model makers wear their own brand
+ * colours instead (Router ISA R452): Claude clay for Anthropic, OpenAI's white, the Gemini blue for Google.
  */
 export const C = {
   accent: "#7aa2f7",
@@ -26,8 +28,9 @@ export const C = {
   warn: "#e0af68",
   bad: "#f7768e",
   deep: "#db4b4b",
-  anthropic: "#ff9e64",
-  openai: "#73daca",
+  anthropic: "#d97757",
+  openai: "#ffffff",
+  google: "#4796e3",
   violet: "#bb9af7",
   sky: "#b4f9f8",
 } as const;
@@ -74,8 +77,8 @@ export function pad(s: string, n: number): string {
 
 /** A section heading: a small bold label in its colour, then a hairline to the edge. */
 export function heading(label: string, color: string, width: number, note?: string): Row {
-  const head: Row = [{ text: "▍", color }, { text: label.toUpperCase(), color, bold: true }];
-  if (note) head.push({ text: `  ${note}`, color: C.muted });
+  const head: Row = [{ text: "▍", color }, { text: blankLabelControls(label).toUpperCase(), color, bold: true }];
+  if (note) head.push({ text: `  ${blankLabelControls(String(note))}`, color: C.muted });
   const used = cellWidth(rowText(head)) + 1;
   head.push({ text: " " + "─".repeat(Math.max(0, width - used)), color: C.track });
   return head;
@@ -84,28 +87,29 @@ export function heading(label: string, color: string, width: number, note?: stri
 /** Model label → its vendor colour on the Models tab. */
 export function modelColor(label: string): string {
   const l = label.toLowerCase();
-  if (["astra", "sol"].includes(l) || l.startsWith("gpt")) return C.openai;
-  if (l.startsWith("gemini")) return C.accent;
+  if (["astra", "sol"].includes(l) || l.startsWith("gpt") || l.startsWith("codex")) return C.openai;
+  if (/^(gemini|neon|carbon|argon)/.test(l)) return C.google;
   if (l.startsWith("grok")) return C.muted;
   return C.anthropic;
 }
 
 /** The ISA chip in the band head: `🧗 CLIMBING  example-slug  ███━━━━ 3/16`. */
 export function isaChip(icon: string, label: string, slug: string, progress: string): Row {
-  const m = /^(\d+)\s*\/\s*(\d+)$/.exec(progress.trim());
+  const shownProgress = blankLabelControls(progress).trim();
+  const m = /^(\d+)\s*\/\s*(\d+)$/.exec(shownProgress);
   const row: Row = [
-    { text: `${icon} ` },
-    { text: label.toUpperCase(), color: C.label, bold: true },
+    { text: `${blankLabelControls(icon)} ` },
+    { text: blankLabelControls(label).toUpperCase(), color: C.label, bold: true },
     { text: " · ", color: C.faint },
-    { text: slug, color: C.text },
+    { text: blankLabelControls(slug), color: C.text },
     { text: " " },
   ];
   if (m && Number(m[2]) > 0) {
     const pct = (Number(m[1]) / Number(m[2])) * 100;
     row.push(...meter(pct, 10, pct >= 100 ? C.ok : C.accent), { text: " " });
-    row.push({ text: progress.trim(), color: pct >= 100 ? C.ok : C.accent, bold: true });
-  } else if (progress.trim()) {
-    row.push({ text: progress.trim(), color: C.accent, bold: true });
+    row.push({ text: shownProgress, color: pct >= 100 ? C.ok : C.accent, bold: true });
+  } else if (shownProgress) {
+    row.push({ text: shownProgress, color: C.accent, bold: true });
   }
   return row;
 }
@@ -175,7 +179,7 @@ const isOpen = (r: { state: string }) => r.state === "running" || r.state === "s
 
 function oneLine(text: string): string {
   // Names, labels and reasons come from journals and agent output: control characters never reach the terminal.
-  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
+  return blankLabelControls(text).replace(/\s+/g, " ").trim();
 }
 
 /** A finite number from untrusted input, else 0: a count never carries text into a row. */
@@ -334,6 +338,9 @@ export function workflowCardRows(run: WfRun | null | undefined, nowMs: number, c
     if (queued > 0) add(`⏸ ${queued} queued`, C.faint);
     if (more > 0) add(`⚠ ${more} more need attention`, WF_TONE.fault);
     if (fold.length > 1) rows.push(fold);
-    return rows.map((r) => clipRow(r.map((g) => (/[\u0000-\u001f\u007f-\u009f]/.test(g.text) ? { ...g, text: oneLine(g.text) } : g)), columns));
+    return rows.map((r) => clipRow(r.map((g) => {
+      const text = blankLabelControls(g.text);
+      return text === g.text ? g : { ...g, text: text.replace(/\s+/g, " ").trim() };
+    }), columns));
   } catch { return []; }
 }

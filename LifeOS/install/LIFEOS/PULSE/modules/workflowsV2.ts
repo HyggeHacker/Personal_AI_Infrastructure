@@ -2,8 +2,9 @@
  * Workflows V2 — the pure logic behind the Cue-style page's two new endpoints.
  *
  *   Run Now guard   which records may be started from the page, and the exact
- *                   `launchctl kickstart` argv for one (ISC-10, A-2).
- *   Live state      which com.lifeos.* labels launchd has running right now.
+ *                   `launchctl kickstart` (macOS) or `systemctl --user start`
+ *                   (Linux) argv for one (ISC-10, A-2).
+ *   Live state      which com.lifeos.* labels launchd or systemd has running now.
  *   Activity        one row per real run, read from the per-run logs the
  *                   sources already keep, falling back to each record's last
  *                   evidence; nothing is ever invented (ISC-9, A-4).
@@ -27,13 +28,33 @@ export type RunEligibility =
   | { allowed: true; label: string }
   | { allowed: false; reason: string };
 
-const REFUSED_BY_RUNTIME: Record<Exclude<WorkflowRecord["runtime"], "launchd" | "agent-job">, string> = {
+const REFUSED_BY_RUNTIME: Record<Exclude<WorkflowRecord["runtime"], "launchd" | "agent-job" | "systemd">, string> = {
   skill: "Skill intents run inside a session, not from this page.",
   "pulse-cron": "This runs inside the Pulse daemon's own scheduler, so there is no launchd label to start.",
   cloud: "This runs on Cloudflare. There is no safe local trigger for it.",
   "project-cron": "This is a cron in a project's Cloudflare deploy. There is no safe local trigger for it.",
   workflow: "Typed workflows run from their CLI: bun LIFEOS/WORKFLOWS/workflow.ts run <name>.",
 };
+
+const DAEMON_REFUSAL = "A daemon is already meant to be running. Starting it again would mean killing it first, and this page never kills a run.";
+
+/** The only systemd unit Run Now may start on Linux: a LifeOS user service (a timer's service), never a template. */
+export const SYSTEMD_SERVICE_RE = /^com\.lifeos\.[A-Za-z0-9][A-Za-z0-9._-]*\.service$/;
+
+/**
+ * Run Now for a systemd record (Linux), the mirror of the launchd rule: only a scheduled timer whose unit is
+ * active, enabled, and named com.lifeos.*. Its service is what the timer starts, so starting the service by hand
+ * is one early run. A daemon (Restart=always service) and a path or on-demand unit are refused.
+ * public issue #3259, @MatiasBarboza (reference, rewritten here)
+ */
+function systemdEligibility(r: WorkflowRecord): RunEligibility {
+  if (r.trigger.kind === "daemon") return { allowed: false, reason: DAEMON_REFUSAL };
+  if (r.trigger.kind !== "schedule") return { allowed: false, reason: "A path-watched or on-demand systemd unit starts when something triggers it, not from this page." };
+  if (!LABEL_RE.test(r.name) || !SYSTEMD_SERVICE_RE.test(`${r.name}.service`)) return { allowed: false, reason: `"${r.name}" is not a com.lifeos.* systemd unit.` };
+  if (!r.enabled) return { allowed: false, reason: "This workflow is disabled." };
+  if (r.installed !== "loaded") return { allowed: false, reason: `systemd does not have its timer active (${r.installed}), so there is nothing to start.` };
+  return { allowed: true, label: r.name };
+}
 
 /** Reason shown for any record the live endpoint does not list (skills). */
 export const DEFAULT_REFUSAL = REFUSED_BY_RUNTIME.skill;
@@ -61,9 +82,10 @@ export function launchdLabel(r: WorkflowRecord): string | null {
  * else is refused with one plain sentence the page shows on the disabled button.
  */
 export function runEligibility(r: WorkflowRecord): RunEligibility {
+  if (r.runtime === "systemd") return systemdEligibility(r);
   if (r.runtime !== "launchd" && r.runtime !== "agent-job") return { allowed: false, reason: REFUSED_BY_RUNTIME[r.runtime] };
   if (r.runtime === "launchd" && r.trigger.kind === "daemon") {
-    return { allowed: false, reason: "A daemon is already meant to be running. Starting it again would mean killing it first, and this page never kills a run." };
+    return { allowed: false, reason: DAEMON_REFUSAL };
   }
   if (r.runtime === "launchd" && r.trigger.kind !== "schedule") {
     return { allowed: false, reason: "An on-demand launchd service starts when something asks for it, not from this page." };
@@ -104,6 +126,17 @@ export function kickstartArgv(uid: string, label: string): string[] {
   return ["launchctl", "kickstart", `gui/${uid}/${label}`];
 }
 
+/**
+ * The argv that starts one LifeOS systemd user service on Linux. `start` on an already running unit is a no-op,
+ * `--no-block` returns once the start is queued, and `--` keeps the unit name from ever reading as a flag. Never
+ * restart, stop or kill: this page never ends an in-flight run.
+ */
+export function systemdStartArgv(label: string): string[] {
+  const unit = `${label}.service`;
+  if (!LABEL_RE.test(label) || !SYSTEMD_SERVICE_RE.test(unit)) throw new Error(`label "${label}" is not a com.lifeos.* systemd unit`);
+  return ["systemctl", "--user", "start", "--no-block", "--", unit];
+}
+
 /* ── Live state ───────────────────────────────────────────────────────── */
 
 /** `launchctl list` → label → pid (null when loaded but not running). Header and junk lines are skipped. */
@@ -120,6 +153,27 @@ export function parseLaunchctlList(text: string): Map<string, number | null> {
   return out;
 }
 
+/**
+ * `systemctl --user show -p Id,ActiveState,MainPID -- <com.lifeos.*.service…>` → label → pid (null when the
+ * service is not running). A service counts as running while it is active, activating or reloading with a main
+ * process, which is a daemon that is up or a timer's run in flight. Non-LifeOS and template ids are skipped.
+ */
+export function parseSystemdServices(text: string): Map<string, number | null> {
+  const out = new Map<string, number | null>();
+  for (const block of text.split(/\n\s*\n/)) {
+    const f: Record<string, string> = {};
+    for (const line of block.split("\n")) {
+      const eq = line.indexOf("=");
+      if (eq > 0) f[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+    }
+    if (!f.Id || !SYSTEMD_SERVICE_RE.test(f.Id)) continue;
+    const pid = /^\d+$/.test(f.MainPID ?? "") ? Number(f.MainPID) : 0;
+    const up = f.ActiveState === "active" || f.ActiveState === "activating" || f.ActiveState === "reloading";
+    out.set(f.Id.slice(0, -".service".length), up && pid > 0 ? pid : null);
+  }
+  return out;
+}
+
 export interface LiveState {
   generatedAt: string;
   /** Eligibility per non-skill record id. Records not listed are refused with `defaultReason`. */
@@ -127,22 +181,23 @@ export interface LiveState {
   defaultReason: string;
   /** Records whose launchd label has a live process right now. */
   running: Array<{ id: string; label: string; pid: number }>;
-  /** False when `launchctl list` could not be read, so `running` is not evidence of anything. */
+  /** False when the live listing (`launchctl list` on macOS, `systemctl --user show` on Linux) could not be read, so `running` is not evidence of anything. */
   launchctlRead: boolean;
 }
 
-export function buildLiveState(inv: Inventory, launchctl: string | null, now: Date): LiveState {
+export function buildLiveState(inv: Inventory, launchctl: string | null, now: Date, systemdShow: string | null = null): LiveState {
   const runnable: Record<string, RunEligibility> = {};
   const running: LiveState["running"] = [];
   const pids = launchctl == null ? new Map<string, number | null>() : parseLaunchctlList(launchctl);
+  const units = systemdShow == null ? new Map<string, number | null>() : parseSystemdServices(systemdShow);
   for (const r of inv.records) {
     if (r.runtime === "skill") continue;
     runnable[r.id] = runEligibility(r);
-    const label = launchdLabel(r);
-    const pid = label ? pids.get(label) : undefined;
+    const label = r.runtime === "systemd" ? r.name : launchdLabel(r);
+    const pid = label ? (r.runtime === "systemd" ? units : pids).get(label) : undefined;
     if (label && typeof pid === "number") running.push({ id: r.id, label, pid });
   }
-  return { generatedAt: now.toISOString(), runnable, defaultReason: DEFAULT_REFUSAL, running, launchctlRead: launchctl != null };
+  return { generatedAt: now.toISOString(), runnable, defaultReason: DEFAULT_REFUSAL, running, launchctlRead: launchctl != null || systemdShow != null };
 }
 
 /* ── Activity ─────────────────────────────────────────────────────────── */
@@ -272,6 +327,7 @@ const EVIDENCE_NOTE: Record<WorkflowRecord["evidence"]["kind"], string> = {
   "state-file": "Last run from Pulse's job state, which keeps only the latest run.",
   "log-mtime": "Last run inferred from when its log last changed.",
   "launchd-exit": "Last exit code from launchd, which keeps only the latest run.",
+  "systemd-result": "Last result from systemd, which keeps only the latest run.",
   none: "",
 };
 
@@ -410,6 +466,95 @@ export function buildActivity(
   rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.key.localeCompare(b.key));
   const cap = Math.max(0, Math.floor(limit));
   return { generatedAt: now.toISOString(), rows: rows.slice(0, cap), total: rows.length, truncated: rows.length > cap, logs, errors };
+}
+
+/* ── Activity counts (?since) ─────────────────────────────────────────── */
+
+export type StatusCounts = Record<ActivityStatus, number>;
+export const ACTIVITY_STATUSES: readonly ActivityStatus[] = ["ok", "error", "running", "incomplete", "skipped", "unknown"];
+export const emptyCounts = (): StatusCounts => ({ ok: 0, error: 0, running: 0, incomplete: 0, skipped: 0, unknown: 0 });
+
+/** A ledger record's status as an Activity status: the mapping ledgerRows applies, own keys only. */
+export function ledgerStatus(status: unknown): ActivityStatus {
+  return typeof status === "string" && Object.hasOwn(LEDGER_STATUS, status) ? LEDGER_STATUS[status] : "unknown";
+}
+
+export interface ActivityCountsResponse {
+  generatedAt: string;
+  /** Runs counted: every row the Activity list would hold whose `at` (its start) is at or after since, up to until. */
+  window: { since: string; until: string };
+  counts: StatusCounts;
+  total: number;
+  /** False when a source's readable history starts after since (named in `short`) or the ledger could not be read. */
+  complete: boolean;
+  short: Array<{ source: string; oldestAt: string | null }>;
+  errors: Array<{ source: string; message: string }>;
+}
+
+/** One agent job's run log, already parsed; `cut` when only its tail was read. */
+export type ParsedRunLog = { rows: ActivityRow[]; skippedLines: number; path: string; cut: boolean } | { error: string; path: string } | null;
+
+/**
+ * How many runs, by status, the Activity list holds since a time, without building the list. The
+ * rows counted are the ones buildActivity would produce with the whole ledger behind it: ledger runs
+ * (and in-flight claims) for typed workflows, per-run history for agent jobs, last evidence for
+ * every other record. `ledger.byRecord` holds the ledger and claim rows at or after since, per
+ * record. A typed workflow counts from the ledger, never its evidence, once it has any ledger
+ * history: rows in the window, or evidence the ledger itself recorded (sources/v2.ts evidenceOf).
+ */
+export function countActivity(
+  inv: Inventory,
+  runLogs: ReadonlyMap<string, ParsedRunLog>,
+  now: Date,
+  sinceMs: number,
+  ledger: { byRecord: ReadonlyMap<string, StatusCounts>; path: string } | null,
+): ActivityCountsResponse {
+  const counts = emptyCounts();
+  const short: ActivityCountsResponse["short"] = [];
+  const errors: ActivityCountsResponse["errors"] = [];
+  const addAll = (c: StatusCounts) => { for (const s of ACTIVITY_STATUSES) counts[s] += c[s]; };
+  if (!ledger) errors.push({ source: "workflow ledger", message: "The run ledger could not be read, so typed workflows count only their last evidence." });
+  const consumed = new Set<string>();
+  for (const r of inv.records) {
+    if (r.runtime === "workflow" && ledger) {
+      const fromLedger = ledger.byRecord.get(r.id);
+      if (fromLedger || (r.evidence.kind === "run-log" && (r.evidence.runs ?? 0) > 0)) {
+        if (fromLedger) addAll(fromLedger);
+        consumed.add(r.id);
+        continue;
+      }
+    }
+    if (r.runtime === "agent-job") {
+      const log = runLogs.get(r.id) ?? null;
+      if (log && "error" in log) errors.push({ source: log.path, message: log.error });
+      if (log && "rows" in log) {
+        if (log.rows.length > 0) {
+          let oldest = Number.POSITIVE_INFINITY;
+          for (const row of log.rows) {
+            const t = Date.parse(row.at);
+            if (t < oldest) oldest = t;
+            if (t >= sinceMs) counts[row.status]++;
+          }
+          if (log.cut && oldest > sinceMs) short.push({ source: log.path, oldestAt: new Date(oldest).toISOString() });
+          continue;
+        }
+        if (log.cut) short.push({ source: log.path, oldestAt: null });
+      }
+    }
+    const row = evidenceRow(r);
+    if (row && Date.parse(row.at) >= sinceMs) counts[row.status]++;
+  }
+  if (ledger) for (const [id, c] of ledger.byRecord) if (!consumed.has(id)) addAll(c);
+  const total = ACTIVITY_STATUSES.reduce((n, s) => n + counts[s], 0);
+  return {
+    generatedAt: now.toISOString(),
+    window: { since: new Date(sinceMs).toISOString(), until: now.toISOString() },
+    counts,
+    total,
+    complete: ledger !== null && short.length === 0,
+    short,
+    errors,
+  };
 }
 
 /* ── Step values (ISC-23) ─────────────────────────────────────────────── */
@@ -704,20 +849,20 @@ export function parseV2RunBody(b: unknown): BodyCheck<{ workflow: string; input:
   return { ok: true, value: { workflow: n.value, input: b.input === undefined ? {} : b.input } };
 }
 
-/** What a runs_on switch tells the page about deploying: moving to cloud never deploys; it waits for the principal's "y". */
+/** What a runs_on switch tells the page about deploying: moving to cloud never deploys; the deploy is a separate, explicit step. */
 export function deployState(runsOn: string, changed: boolean): { state: "none" | "awaiting-approval"; message: string } {
   if (runsOn !== "cloud") return { state: "none", message: "Runs locally; nothing to deploy." };
   return {
     state: "awaiting-approval",
-    message: changed ? 'Moved to cloud. The deploy is waiting for your "y"; nothing was deployed.' : 'Already on cloud. Any deploy still waits for your "y".',
+    message: changed ? 'Moved to cloud. Nothing was deployed; deploy it from the command line when you are ready.' : 'Already on cloud. Nothing deploys from this page; deploy from the command line.',
   };
 }
 
-/** After an F17 edit of a cloud workflow (ISC-165): the file changed, nothing deployed, the deploy waits for "y". */
+/** After an F17 edit of a cloud workflow (ISC-165): the file changed, nothing deployed, the deploy is a separate step. */
 export function editDeployState(runsOn: string, changed: boolean): { state: "none" | "awaiting-approval"; message: string } {
   if (runsOn !== "cloud") return { state: "none", message: "Runs locally; nothing to deploy." };
   return changed
-    ? { state: "awaiting-approval", message: 'Saved. This workflow runs on Cloudflare, so the change goes live only after a deploy, which waits for your "y". Nothing was deployed.' }
+    ? { state: "awaiting-approval", message: 'Saved. This workflow runs on Cloudflare, so the change goes live only after a deploy, which you run from the command line. Nothing was deployed.' }
     : { state: "none", message: "Nothing changed, so nothing waits to deploy." };
 }
 

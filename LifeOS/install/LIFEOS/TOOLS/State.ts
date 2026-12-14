@@ -1,14 +1,16 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.7
+ * @version 1.0.1.12
  * State.ts — short-form current-state journal (H2/M3-style entries).
  *
  * The grammar: <Letter(s)><Digit 1-5> with an optional free-text note.
  * Scale: 1 really bad · 2 bad · 3 fine, never a crisis · 4 and 5 the preferred range (higher is better,
- * star-rating semantics — scale rationale: OPERATIONAL_PREFERENCES / the state-logging skill).
+ * star-rating semantics — scale rationale: PREFERENCES / the state-logging skill).
  *   H overall · M mood · E energy · S sleep · R relationships · F financial
  *   C creativity · CF creative freedom
  *   W workout · K walk  (W/K are freshness counters — a bare `W` resets them)
+ * Those are the built-in letters. An install replaces the whole roster with
+ * USER/CONFIG/state-dimensions.json (see loadRoster); without that file the built-in letters apply.
  * Freshness is per-dimension, three tiers (fresh/aging/stale) from windows
  * declared in DIMENSIONS; current.json mirrors the windows for jq consumers.
  *
@@ -17,26 +19,27 @@
  *   current.json  — derived snapshot (latest value + ts per dimension)
  *
  * Consumers: LIFEOS_StatusLine.sh (jq read of current.json — never spawns bun),
- * the state-logging skill, the Interview skill, Hermes.
+ * the state-logging skill, the Interview skill.
  *
  * Usage:
  *   bun State.ts log "M2"                  # rate mood 2
  *   bun State.ts log "M1 slept badly"      # rating + note
  *   bun State.ts log "W"                   # reset workout freshness
  *   bun State.ts log "H3" --source interview
- *   bun State.ts reset W|K                 # same as bare-letter log
+ *   bun State.ts reset W                   # same as bare-letter log (any freshness letter)
  *   bun State.ts current [--json]          # snapshot, human or JSON
  *   bun State.ts statusline                # compact plain-text segment
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { dirname, join, relative, resolve, isAbsolute } from "path";
 import { fileURLToPath } from "url";
-import { invariant } from "./Invariant";
+import { invariant, InvariantViolation } from "./Invariant";
+import { loadLifeosConfig } from "./LifeosConfig";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 // Resolved per call, never at import: bun test shares one process across files, so an import-time constant
-// would pin whichever LIFEOS_STATE_DIR the first importer saw (2026-09-05, found by bisecting a polluted run).
+// would pin whichever LIFEOS_STATE_DIR the first importer saw.
 const stateDir = (): string => process.env.LIFEOS_STATE_DIR || join(SCRIPT_DIR, "..", "USER", "STATE");
 const logPath = (): string => join(stateDir(), "log.jsonl");
 const currentPath = (): string => join(stateDir(), "current.json");
@@ -57,7 +60,7 @@ const currentPath = (): string => join(stateDir(), "current.json");
 // Parser note: the shorthand regex takes letters greedily ({1,2}), so single-letter
 // C never shadows CF — "CF2" still parses as CF.
 //
-// Freshness model (v2, 2026-08-17): each dimension decays at its own rate, so
+// Each dimension decays at its own rate, so
 // staleness is per-dim, never a global constant. Rating dims carry freshH/staleH
 // (hours): age ≤ freshH → fresh · ≤ staleH → aging · beyond → stale. Freshness
 // dims carry targetDays (the cadence the counter exists to protect): days ≤
@@ -67,17 +70,30 @@ const currentPath = (): string => join(stateDir(), "current.json");
 // `label` is the DISPLAY name (statusline and any dashboard) — the input
 // grammar stays the single letters, but rendered output always uses words:
 // bare letters are not readable at a glance.
-export const DIMENSIONS: Record<
-  string,
-  {
-    name: string;
-    label: string;
-    kind: "rating" | "freshness";
-    freshH?: number;
-    staleH?: number;
-    targetDays?: number;
+function habitTargets(): Record<string, number> {
+  try {
+    const { integrations } = loadLifeosConfig();
+    const targets = (integrations.state_log as { freshness_days?: unknown } | undefined)?.freshness_days;
+    if (!targets || typeof targets !== "object") return {};
+    return Object.fromEntries(Object.entries(targets).filter(([, days]) =>
+      typeof days === "number" && Number.isFinite(days) && days > 0
+    ));
+  } catch {
+    return {};
   }
-> = {
+}
+
+export interface DimensionSpec {
+  name: string;
+  label: string;
+  kind: "rating" | "freshness";
+  freshH?: number;
+  staleH?: number;
+  targetDays?: number;
+  nudge?: boolean;
+}
+
+const builtInDimensions = (targets: Record<string, number>): Record<string, DimensionSpec> => ({
   H: { name: "overall", label: "OVR", kind: "rating", freshH: 24, staleH: 72 },
   M: { name: "mood", label: "MOOD", kind: "rating", freshH: 12, staleH: 36 },
   E: { name: "energy", label: "ENRG", kind: "rating", freshH: 12, staleH: 36 },
@@ -86,10 +102,67 @@ export const DIMENSIONS: Record<
   F: { name: "financial", label: "FIN", kind: "rating", freshH: 72, staleH: 168 },
   C: { name: "overall creativity", label: "CREAT", kind: "rating", freshH: 24, staleH: 72 },
   CF: { name: "creative freedom", label: "FREE", kind: "rating", freshH: 24, staleH: 72 },
-  W: { name: "workout", label: "WKOUT", kind: "freshness", targetDays: 2 },
-  K: { name: "walk", label: "WALK", kind: "freshness", targetDays: 1 },
-  A: { name: "affirmation", label: "AFFIRM", kind: "freshness", targetDays: 1 },
-};
+  W: { name: "workout", label: "WKOUT", kind: "freshness", targetDays: targets.W, nudge: targets.W !== undefined },
+  K: { name: "walk", label: "WALK", kind: "freshness", targetDays: targets.K, nudge: targets.K !== undefined },
+  A: { name: "affirmation", label: "AFFIRM", kind: "freshness", targetDays: targets.A },
+});
+
+/** Where an install keeps its own roster. LIFEOS_STATE_ROSTER points elsewhere (tests). */
+export const rosterPath = (): string =>
+  process.env.LIFEOS_STATE_ROSTER || join(SCRIPT_DIR, "..", "USER", "CONFIG", "state-dimensions.json");
+
+const positive = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+/**
+ * Parse a roster file: {"dimensions": {"<letter>": {name, label, kind, freshH, staleH} | {name, label,
+ * kind: "freshness", targetDays?, nudge?}}}, in display order. A freshness letter without targetDays takes
+ * the configured freshness_days target; nudge needs a target. Public issue #3086 (moved from #2627, @hjbrandt).
+ */
+export function parseRoster(text: string, targets: Record<string, number>): Record<string, DimensionSpec> | { error: string } {
+  let doc: unknown;
+  try { doc = JSON.parse(text); } catch (e) { return { error: `not JSON: ${(e as Error).message}` }; }
+  const dims = (doc as { dimensions?: unknown } | null)?.dimensions;
+  if (!dims || typeof dims !== "object" || Array.isArray(dims)) return { error: 'needs a "dimensions" object keyed by letter' };
+  const out: Record<string, DimensionSpec> = {};
+  for (const [letter, raw] of Object.entries(dims as Record<string, unknown>)) {
+    if (!/^[A-Z]{1,2}$/.test(letter)) return { error: `"${letter}" is not one or two capital letters` };
+    const s = raw as Partial<DimensionSpec> | null;
+    if (!s || typeof s.name !== "string" || !s.name || typeof s.label !== "string" || !s.label) return { error: `${letter} needs a name and a label` };
+    if (s.kind === "rating") {
+      if (!positive(s.freshH) || !positive(s.staleH) || s.freshH > s.staleH) return { error: `${letter} needs freshH ≤ staleH, both positive hours` };
+      out[letter] = { name: s.name, label: s.label, kind: "rating", freshH: s.freshH, staleH: s.staleH };
+    } else if (s.kind === "freshness") {
+      if (s.targetDays !== undefined && !positive(s.targetDays)) return { error: `${letter} targetDays must be a positive number` };
+      if (s.nudge !== undefined && typeof s.nudge !== "boolean") return { error: `${letter} nudge must be true or false` };
+      const targetDays = s.targetDays ?? targets[letter];
+      out[letter] = { name: s.name, label: s.label, kind: "freshness", targetDays, ...(s.nudge ? { nudge: targetDays !== undefined } : {}) };
+    } else {
+      return { error: `${letter} kind must be "rating" or "freshness"` };
+    }
+  }
+  if (Object.keys(out).length === 0) return { error: "lists no dimensions" };
+  return out;
+}
+
+/** The install's roster when the file exists and parses, the built-in roster otherwise. A bad file warns and falls back. */
+export function loadRoster(path: string, targets: Record<string, number>): Record<string, DimensionSpec> {
+  if (!existsSync(path)) return builtInDimensions(targets);
+  const parsed = parseRoster(readFileSync(path, "utf8"), targets);
+  if ("error" in parsed && typeof parsed.error === "string") {
+    console.error(`State: ignoring ${path} (${parsed.error}); using the built-in dimensions`);
+    return builtInDimensions(targets);
+  }
+  return parsed as Record<string, DimensionSpec>;
+}
+
+export const DIMENSIONS: Record<string, DimensionSpec> = loadRoster(rosterPath(), habitTargets());
+
+// The statusline, Pulse and Socrates read the roster from here instead of keeping their own letter lists, so a
+// letter changed above reaches all of them. `nudge` marks a freshness habit the statusline names when due
+// when it has a configured target, which Socrates also uses. Affirmation is tracked without a nudge.
+// public issue #2627, @hjbrandt
+export const dimsOfKind = (kind: "rating" | "freshness"): string[] => Object.keys(DIMENSIONS).filter((d) => DIMENSIONS[d].kind === kind);
+export const nudgedDims = (): string[] => dimsOfKind("freshness").filter((d) => DIMENSIONS[d].nudge === true);
 
 export type FreshnessTier = "fresh" | "aging" | "stale";
 
@@ -225,11 +298,87 @@ export function freshnessTier(dim: string, ts: string, now: Date = new Date()): 
   invariant(spec, `dim ${dim} not in roster`);
   if (spec.kind === "freshness") {
     const days = daysSince(ts, now);
-    const target = spec.targetDays ?? 2;
+    const target = spec.targetDays;
+    if (target === undefined) return "fresh";
     return days <= target ? "fresh" : days <= 2 * target ? "aging" : "stale";
   }
   const age = hoursSince(ts, now);
   return age <= (spec.freshH ?? 24) ? "fresh" : age <= (spec.staleH ?? 72) ? "aging" : "stale";
+}
+
+// ── Affirmation streak (public issue #2548, @hjbrandt) ───────────────────────
+// The streak line in the practice file is a view of the log: consecutive local calendar days with an A entry,
+// ending at the latest one. State.ts keeps it, so the Pulse check-in path (which never reads SKILL.md) bumps it too.
+
+const localDay = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** Consecutive local days with an A entry ending at the latest one; 0 when the latest is older than yesterday (the run is broken). */
+export function affirmationStreak(entries: StateEntry[], now: Date = new Date()): number {
+  const days = new Set<string>();
+  let latest: Date | null = null;
+  for (const e of entries) {
+    if (e.dim !== "A") continue;
+    const t = new Date(e.ts);
+    if (Number.isNaN(t.getTime())) continue;
+    days.add(localDay(t));
+    if (!latest || t > latest) latest = t;
+  }
+  if (!latest) return 0;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (localDay(latest) < localDay(yesterday)) return 0;
+  let n = 0;
+  const cursor = new Date(latest.getFullYear(), latest.getMonth(), latest.getDate());
+  while (days.has(localDay(cursor))) {
+    n++;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return n;
+}
+
+/** The practice file Config.md names, as an absolute path inside the install root, or null (not configured, not a .md, or escapes the root). */
+export function practiceFileFromConfig(configText: string, root: string): string | null {
+  const m = configText.match(/\*\*Affirmation practice file:\*\*\s*`?([^\s`]+?\.md)/);
+  if (!m) return null;
+  const abs = resolve(root, m[1]);
+  const rel = relative(resolve(root), abs);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return abs;
+}
+
+/** Rewrite the first `Streak: N days` line (a list marker before it is kept). Returns the new text, or null when nothing changes. */
+export function withStreakLine(text: string, streak: number): string | null {
+  const re = /^(\s*(?:[-*]\s+)?)Streak: .*$/m;
+  if (!re.test(text)) return null;
+  const next = text.replace(re, `$1Streak: ${streak} ${streak === 1 ? "day" : "days"}`);
+  return next === text ? null : next;
+}
+
+/**
+ * Sync the practice file's streak line from the log. Never throws: the practice file can't break a log write.
+ * Skipped when LIFEOS_STATE_DIR is set, so tests never touch the real file. `opts` is the test seam.
+ */
+export function syncAffirmationStreak(
+  entries: StateEntry[],
+  opts: { configPath?: string; root?: string; now?: Date } = {},
+): boolean {
+  try {
+    if (!opts.configPath && process.env.LIFEOS_STATE_DIR) return false;
+    const root = opts.root ?? join(SCRIPT_DIR, "..", "..");
+    const configPath = opts.configPath ?? join(SCRIPT_DIR, "..", "USER", "CUSTOMIZATIONS", "SKILLS", "StateLog", "Config.md");
+    if (!existsSync(configPath)) return false;
+    const file = practiceFileFromConfig(readFileSync(configPath, "utf8"), root);
+    if (!file || !existsSync(file)) return false;
+    const target = realpathSync(file);
+    const streak = affirmationStreak(entries, opts.now);
+    invariant(Number.isInteger(streak) && streak >= 0, `streak ${streak} is not a count of days`);
+    const next = withStreakLine(readFileSync(target, "utf8"), streak);
+    if (next === null) return false;
+    writeFileSync(target, next);
+    return true;
+  } catch (e) {
+    if (e instanceof InvariantViolation) throw e; // an impossible state fails loud; only I/O trouble is swallowed
+    return false;
+  }
 }
 
 export function logEntry(parsed: ParsedEntry, source: string): StateEntry {
@@ -249,8 +398,10 @@ export function logEntry(parsed: ParsedEntry, source: string): StateEntry {
     source,
   };
   appendFileSync(logPath(), JSON.stringify(entry) + "\n");
-  const current = deriveCurrent(readLog());
+  const all = readLog();
+  const current = deriveCurrent(all);
   writeFileSync(currentPath(), JSON.stringify(current, null, 2) + "\n");
+  if (entry.dim === "A") syncAffirmationStreak(all);
   return entry;
 }
 
@@ -356,7 +507,7 @@ if (import.meta.main) {
       const dim = (args[0] || "").toUpperCase();
       const spec = DIMENSIONS[dim];
       if (!spec || spec.kind !== "freshness") {
-        console.error(`reset takes a freshness dimension (W or K), got "${args[0] ?? ""}"`);
+        console.error(`reset takes a freshness dimension (${dimsOfKind("freshness").join(", ")}), got "${args[0] ?? ""}"`);
         process.exit(1);
       }
       logEntry({ dim, value: null }, source === "manual" ? "signal" : source);
@@ -377,11 +528,12 @@ if (import.meta.main) {
       // Re-derive current.json from the full log — picks up window/schema changes.
       ensureDir();
       writeFileSync(currentPath(), JSON.stringify(deriveCurrent(readLog()), null, 2) + "\n");
+      syncAffirmationStreak(readLog());
       console.log(`current.json rebuilt (${Object.keys(readLog().reduce((a, e) => ({ ...a, [e.dim]: 1 }), {})).length} dims)`);
       break;
     }
     default:
-      console.log("usage: State.ts log <entry> [--source s] | reset W|K | current [--json] | statusline | rebuild");
+      console.log(`usage: State.ts log <entry> [--source s] | reset ${dimsOfKind("freshness").join("|")} | current [--json] | statusline | rebuild`);
       process.exit(cmd ? 1 : 0);
   }
 }

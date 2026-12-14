@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.5
+ * @version 1.0.1.7
  * RecurrenceLedger.ts — derived failure-class ledger over the observability streams.
  *
  * PURPOSE:
@@ -33,6 +33,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import { uniKey } from "./lib/UnicodeKey"; // public discussion #3107
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // ── Paths (LIFEOS_DIR override mirrors the hook/test convention) ────────────
@@ -95,7 +96,7 @@ export interface ClassReportRow {
 
 // ── Class-ID derivation (deterministic, no LLM) ──────────────────────────────
 function slugify(s: string, cap = 48): string {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, cap) || "unknown";
+  return uniKey(s, { max: cap, fallback: "unknown" });
 }
 
 /** Normalized signature for a tool error: first meaningful line, digits and paths stripped. */
@@ -119,12 +120,14 @@ export function classifyCaptureText(text: string): string {
 }
 
 // ── Stream parsers ───────────────────────────────────────────────────────────
-function loadJsonl(filepath: string): any[] {
+/** `onSkip` is told about every line that did not parse, so a caller can say how much of a stream it could not read
+ *  (public issue #2511, @drpaulobernardy). */
+export function loadJsonl(filepath: string, onSkip?: (filepath: string) => void): any[] {
   if (!fs.existsSync(filepath)) return [];
   return fs.readFileSync(filepath, "utf-8")
     .split("\n")
     .filter(l => l.trim())
-    .map(l => { try { return JSON.parse(l); } catch { return null; } })
+    .map(l => { try { return JSON.parse(l); } catch { onSkip?.(filepath); return null; } })
     .filter(x => x !== null);
 }
 
@@ -196,11 +199,11 @@ function collectCaptureEvents(): FailureEvent[] {
 }
 
 /** All failure events across every stream, oldest-first. windowDays=0 → all history. */
-export function collectFailureEvents(windowDays = 0): FailureEvent[] {
+export function collectFailureEvents(windowDays = 0, onSkip?: (filepath: string) => void): FailureEvent[] {
   const cutoff = windowDays > 0 ? Date.now() - windowDays * 86400_000 : 0;
   const events: FailureEvent[] = [];
   for (const s of STREAMS) {
-    for (const r of loadJsonl(path.join(OBS_DIR, s.file))) {
+    for (const r of loadJsonl(path.join(OBS_DIR, s.file), onSkip)) {
       const e = s.toEvent(r);
       if (!e || !e.ts) continue;
       if (cutoff && new Date(e.ts).getTime() < cutoff) continue;
@@ -224,9 +227,9 @@ export interface ObservabilityCluster {
 
 /** Window-scoped clusters for the deriver's intake. Capture events excluded —
  *  those already flow to the deriver via Errata (replacement since 2026-09-20). */
-export function collectObservabilityClusters(windowDays: number): ObservabilityCluster[] {
+export function collectObservabilityClusters(windowDays: number, onSkip?: (filepath: string) => void): ObservabilityCluster[] {
   const byClass = new Map<string, FailureEvent[]>();
-  for (const e of collectFailureEvents(windowDays)) {
+  for (const e of collectFailureEvents(windowDays, onSkip)) {
     if (e.source === "failure-capture") continue;
     const arr = byClass.get(e.classId) ?? [];
     arr.push(e);

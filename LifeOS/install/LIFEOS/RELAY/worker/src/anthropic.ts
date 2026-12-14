@@ -10,8 +10,11 @@ export interface LlmTool { name: string; description: string; input_schema: Reco
 export type LlmEvent =
 	| { type: "text"; text: string }
 	| { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-	| { type: "stop"; reason: string };
-export type LlmStream = (req: { system: string; messages: LlmMessage[]; tools: LlmTool[]; signal: AbortSignal }) => AsyncIterable<LlmEvent>;
+	/** Why the reply ended: end_turn, tool_use, max_tokens, refusal, or "" when the stream broke before saying. category is
+	 *  stop_details.category on a refusal (F44 ISC-460). */
+	| { type: "stop"; reason: string; category?: string };
+/** `system` is the long, slowly changing prompt (cached); `live` is a short tail that changes every turn (never cached). */
+export type LlmStream = (req: { system: string; live?: string; messages: LlmMessage[]; tools: LlmTool[]; signal: AbortSignal }) => AsyncIterable<LlmEvent>;
 
 export async function* parseAnthropicStream(body: ReadableStream<Uint8Array>): AsyncGenerator<LlmEvent> {
 	const reader = body.getReader();
@@ -19,6 +22,7 @@ export async function* parseAnthropicStream(body: ReadableStream<Uint8Array>): A
 	const tools = new Map<number, { id: string; name: string; json: string }>();
 	let buf = "";
 	let reason = "";
+	let category: string | undefined;
 	for (;;) {
 		const { done, value } = await reader.read();
 		if (done) break;
@@ -42,20 +46,30 @@ export async function* parseAnthropicStream(body: ReadableStream<Uint8Array>): A
 				let input: Record<string, unknown> = {};
 				try { input = t.json ? JSON.parse(t.json) : {}; } catch { input = {}; }
 				yield { type: "tool_use", id: t.id, name: t.name, input };
-			} else if (ev.type === "message_delta") reason = ev.delta?.stop_reason ?? reason;
+			} else if (ev.type === "message_delta") {
+				reason = ev.delta?.stop_reason ?? reason;
+				const c = ev.delta?.stop_details?.category ?? ev.stop_details?.category;
+				if (typeof c === "string" && c) category = c;
+			}
 			else if (ev.type === "error") throw new Error(`anthropic stream error: ${ev.error?.type ?? "unknown"}`);
 		}
 	}
-	yield { type: "stop", reason };
+	yield { type: "stop", reason, ...(category ? { category } : {}) };
 }
 
-export function anthropicStream(apiKey: string, model: string, maxTokens = 300): LlmStream {
+/** Keep the talker's token budget for spoken replies by disabling thinking (F44 ISC-460).
+ *  Claude Haiku 5.5 accepts {type: "disabled"} at the default effort. */
+export function talkerBody(model: string, maxTokens: number, system: string, messages: LlmMessage[], tools: LlmTool[]): Record<string, unknown> {
+	return { model, max_tokens: maxTokens, stream: true, thinking: { type: "disabled" }, system, messages, ...(tools.length ? { tools } : {}) };
+}
+
+export function anthropicStream(apiKey: string, model: string, maxTokens = 1024): LlmStream {
 	return async function* ({ system, messages, tools, signal }) {
 		const res = await fetch("https://api.anthropic.com/v1/messages", {
 			method: "POST",
 			signal,
 			headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-			body: JSON.stringify({ model, max_tokens: maxTokens, stream: true, system, messages, ...(tools.length ? { tools } : {}) }),
+			body: JSON.stringify(talkerBody(model, maxTokens, system, messages, tools)),
 		});
 		if (!res.ok || !res.body) throw new Error(`anthropic ${res.status}`);
 		yield* parseAnthropicStream(res.body);

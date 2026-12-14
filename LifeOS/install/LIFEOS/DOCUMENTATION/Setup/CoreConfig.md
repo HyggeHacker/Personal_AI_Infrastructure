@@ -1,5 +1,5 @@
 ---
-version: 1.0.2
+version: 1.0.1.0
 ---
 
 # Core config (settings, rules and small switches)
@@ -8,20 +8,32 @@ Status: `bun LIFEOS/TOOLS/LifeosConfig.ts` · required
 
 ## What it does
 
-Core config is the set of files in `LIFEOS/USER/CONFIG/` that every other system reads to learn how your install is set up. The two that must be right are `LIFEOS_CONFIG.toml`, which holds your name, timezone, your assistant's name and voice, and where your folders live, and `OPERATIONAL_PREFERENCES.md`, your own working rules, which the assistant reads at the start of every session. The system's general rules ship with LifeOS; this file is where your preferences go.
+Core config is the set of files in `LIFEOS/USER/CONFIG/` that every other system reads to learn how your install is set up. The two that must be right are `LIFEOS_CONFIG.toml`, which holds your name, timezone, your assistant's name and voice, and where your folders live, and `PREFERENCES.md`, your own working rules, which the assistant reads at the start of every session. The system's general rules ship with LifeOS; this file is where your preferences go.
 
 Several small files sit beside them. Most do nothing until you choose to change them, and each ships in a safe "not configured" state:
 
 | File | What it is |
 |---|---|
 | `STANDING_FACTS.md` | A few one-line facts that are added to every turn, such as capabilities you already have, so the assistant stops rediscovering them. |
+| `replaced.json` | What you replaced or retired and what took its place, added to every turn. Verification requires a readable register. A new install can start with `{"rows":[]}`. See [Replaced](#replaced) before adding a row. |
+| `runner-allow.json` | Optional JSON array of objects with `runner` (exact command, hook or MCP URL, plugin ID, directory, extension path or launchd label) and a nonempty `reason`. Use `~` for your home directory. Editor extension paths such as `~/.cursor/extensions/publisher.name` match across version and platform updates, even if the allowance includes the old version. Grant exceptions individually after review. A retired token always blocks, even for an allowed runner. |
 | `settings.user.json` | Your overlay on the harness settings. Shipped as `{}`, which changes nothing. |
-| `notifications.json` | The most unrequested interruptions per day you will accept. Shipped at 12, which is also the built-in default. |
+| `notifications.json` | The most unrequested interruptions per day you will accept. Shipped at 12, which is also the built-in default: a working value if you skip it. |
+| `heartbeat.json` | Quiet hours for every system that texts you (`quietHours`, 24h, in your timezone): a text due inside the window is held. Shipped as 23:30 to 07:00, a working default; change it only if your night differs. |
+| `overage.json` | The monthly ceiling for the emergency API lane. Shipped at 0, which keeps that lane closed (nothing bills and it cannot arm), a safe default; `Overage.md` explains how to open it. |
 | `delivery-roots.json` | The folders where finished files land, watched by the output reconciler. Shipped as Downloads, Desktop, Documents and iCloud Drive. |
 | `deploy-registration-gate.json` | Optional checks run after you deploy a site. Shipped empty, which skips them. |
 | `LocalPatches.json` | A list of edits you keep on shipped files. Shipped empty, because most installs never need one. |
 
 `README.md` and `FILES.md` in the same folder describe the rest of the folder, file by file.
+
+## Replaced
+
+Preview a retirement with `bun LIFEOS/TOOLS/Replaced.ts add --old NAME --now SUCCESSOR`. Omit `--now` when there is no successor. The preview writes nothing. Review each location and action, then repeat with `--apply` to carry out the listed changes and append the row. Repeating `--host NAME` limits cleanup to those machines.
+
+LifeOS removes matching hook entries and plugin directories from the settings sources and regenerates `settings.json` with MergeSettings. Services removes the listed registrations from `services.json` and uninstalls owned launchd jobs. The installer identifies files it wrote in agent homes through `skills/LifeOS/install/RETIREMENTS.json`. Files move into a dated folder in `~/.Trash`. A sidecar registration belongs to LifeOS even when its daemon belongs to the vendor.
+
+Remove vendor apps and daemons yourself. A `--token` regex or a `--residue` path helps find leftovers and grants no removal rights. Run `bun LIFEOS/TOOLS/Replaced.ts check` afterwards. The `replaced-live` integrity check flags remaining runners, recorded paths and replacements mentioned in memory but missing from the register.
 
 ## Fill in
 
@@ -31,11 +43,11 @@ The interview writes the first version of `LIFEOS_CONFIG.toml` (see Identity.md)
 |---|---|
 | `[principal]` | `name` and `timezone` are required. `pronunciation`, `hometown` and `currency` (a code such as `USD` or `EUR`) are optional. |
 | `[da]` | `name` is required. `full_name`, `display_name` and `color` are optional. |
-| `[da.voices.main]` | `fish_reference_id` (the Fish Audio voice model id) is the one voice setting that matters. `voice_id` is an optional marker Fish resolvers use to recognize the voice. `fish_speed` tunes the pace; `voice_name` and `volume` are optional. See Voice.md. |
+| `[da.voices.main]` | `voice_id` (the ElevenLabs voice id) is the one voice setting that matters. `voice_name` and `volume` (0 to 1.0) are optional, as are `stability`, `similarity_boost`, `style`, `use_speaker_boost` and `pace` (a resting register and manner in words; feeling stays in each line's tag). See Voice.md. |
 | `[integrations.*]` | One table per integration. The Cloudflare table names the environment variable that holds the token. |
 | `[paths]` | `user_dir` and `projects_dir`, where your files and code projects live. The defaults are `~/.claude/LIFEOS/USER` and `~/Projects`. |
 
-Entries in `OPERATIONAL_PREFERENCES.md` are short bullets under headings such as tool preferences, repo conventions, deployment and one heading per domain you work in. It is one file that loads every session. A preference says what you want and belongs there; a step that says how belongs only as a safety gate, a tool contract or a verified gotcha, and gotchas go under § Gotchas. Write an entry when you catch yourself correcting the assistant twice. The history behind an entry lives in git.
+Entries in `PREFERENCES.md` are short bullets under headings such as tool preferences, repo conventions, deployment and one heading per domain you work in. It is one file that loads every session. A preference says what you want and belongs there; a step that says how belongs only as a safety gate, a tool contract or a verified gotcha, and gotchas go under § Gotchas. Write an entry when you catch yourself correcting the assistant twice. The history behind an entry lives in git.
 
 For settings, do not edit the generated `~/.claude/settings.json`. At the start of each session LifeOS rebuilds it from `settings.system.json` plus your `settings.user.json`, and your overlay wins any conflict. The merge rules, from `LIFEOS/TOOLS/MergeSettings.ts`: objects merge key by key, a plain value or array in your overlay replaces the system one, `{ "__merge": "append", "values": [...] }` adds to an array, and `{ "__merge": "remove" }` drops a key. For example, this adds one permission and keeps the system list:
 
